@@ -4,6 +4,47 @@ import { ChatGptBrowserWorker } from "../src/adapters/chatgpt-web/browser-worker
 import { chatGptHtmlToMarkdown, ChatGptMarkdownBuffer } from "../src/adapters/chatgpt-web/markdown";
 import { readFileSync } from "node:fs";
 
+test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("response scrolling visits intermediate lazy diagrams and extracts the final hydrated source", async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHATGPT_DOM_TEST_BROWSER, headless: true });
+  try {
+    const page = await browser.newPage();
+    const worker = Object.create(ChatGptBrowserWorker.prototype) as any;
+    await page.setContent(`<div id="thread" style="height:240px;overflow-y:auto;overflow-anchor:none">
+      <article id="turn"><div class="markdown"><p style="height:650px">Start.</p>
+        <div id="diagram" data-chatgpt-mermaid-preview style="height:100px"></div>
+        <p style="height:650px">End.</p></div><button data-testid="copy-turn-action-button">Copy</button>
+      </article></div><div id="unrelated" style="height:100px;overflow:auto"><div style="height:500px"></div></div>`);
+    await page.evaluate(() => {
+      const thread = document.querySelector('#thread')!;
+      const diagram = document.querySelector('#diagram')!;
+      const observer = new IntersectionObserver(entries => {
+        if (!entries.some(entry => entry.isIntersecting)) return;
+        diagram.innerHTML = '<pre><code class="language-mermaid">flowchart TD\nA --&gt; B</code></pre>';
+        observer.disconnect();
+      }, { root: thread });
+      observer.observe(diagram);
+    });
+    const turn = page.locator('#turn');
+    const before = await worker.responseDomSnapshot(turn, {});
+    expect(chatGptHtmlToMarkdown(before.fullHtml)).not.toContain('flowchart TD');
+    expect(before.pendingMermaid).toBeTrue();
+    const first = await worker.scrollResponseViewport(turn);
+    expect(first).toBe('moving');
+    expect(await page.locator('#thread').evaluate(node => node.scrollTop)).toBeLessThanOrEqual(240);
+    for (let step = 0; step < 20; step++) {
+      await page.waitForTimeout(50);
+      if (await worker.scrollResponseViewport(turn) === 'end') break;
+    }
+    expect(await page.locator('#thread').evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1);
+    expect(await page.locator('#unrelated').evaluate(node => node.scrollTop)).toBe(0);
+    await page.locator('#diagram code').waitFor({ state: 'attached' });
+    expect(await worker.scrollResponseViewport(turn, undefined, true)).toBe('end');
+    const after = await worker.responseDomSnapshot(turn, {});
+    expect(after.pendingMermaid).toBeFalse();
+    expect(chatGptHtmlToMarkdown(after.fullHtml)).toBe('Start.\n\n```mermaid\nflowchart TD\nA --> B\n```\n\nEnd.');
+  } finally { await browser.close(); }
+}, 15_000);
+
 // 2026-11-08, #948: scrolling a real retained ChatGPT conversation removed whole
 // data-turn-key groups. Returning to them reported three new user turns without Send.
 test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("scrolling previously observed history cannot acknowledge Send after helper replacement", async () => {
