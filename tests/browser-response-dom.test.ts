@@ -773,12 +773,105 @@ test("mutable references buffer from the preview while preceding paragraphs keep
     { occurrence: 0, label: "Download report", href: "https://example.com/report", source: "anchor" },
   ]);
   const buffer = new ChatGptMarkdownBuffer(undefined, 0);
-  expect(buffer.observe(frames[0]!.markdownSegments, 0)).toBe("Intro.");
-  for (const frame of frames.slice(1)) expect(buffer.observe(frame.markdownSegments, 1)).toBe("");
-  expect(buffer.finish()).toEqual({
+  const prefix = buffer.observe(frames[0]!.markdownSegments, 0);
+  expect(prefix).toBe("Intro.");
+  let streamed = prefix;
+  for (const [index, frame] of frames.slice(1).entries()) {
+    const delta = buffer.observe(frame.markdownSegments, index + 1);
+    expect(delta).toBe("");
+    streamed += delta;
+  }
+  const finished = buffer.finish();
+  expect(finished).toEqual({
     markdown: "Intro.\n\n[Download report](https://example.com/report)\n\nClosing note.",
     delta: "\n\n[Download report](https://example.com/report)\n\nClosing note.",
   });
+  const complete = new ChatGptMarkdownBuffer(undefined, 0, "complete");
+  for (const [index, frame] of frames.entries()) expect(complete.observe(frame.markdownSegments, index)).toBe("");
+  expect(complete.finish()).toEqual({ markdown: finished.markdown, delta: finished.markdown });
+  expect(streamed + finished.delta).toBe(finished.markdown);
+  expect(buffer.observe(frames[3]!.markdownSegments, 10)).toBe("");
+  expect(buffer.currentSnapshotIsConsistent()).toBeTrue();
+  expect(buffer.finish()).toEqual({ markdown: finished.markdown, delta: "" });
+});
+
+test("a permanently unresolved preview delivers only its visible label after the stable prefix", async () => {
+  const html = `<section id="turn"><div class="markdown"><p>Intro.</p>
+    <div id="preview" data-chatgpt-copy-reference="0" data-markdown-copy="contents">View report</div>
+    <p>Pending tail.</p><p>Closing.</p></div></section>`;
+  const [initial, removed, restored] = await snapshots(html, [
+    doc => { doc.getElementById("preview")!.remove(); },
+    doc => {
+      const preview = doc.createElement("div");
+      preview.setAttribute("data-chatgpt-copy-reference", "0");
+      preview.setAttribute("data-markdown-copy", "contents");
+      preview.textContent = "View report";
+      const answer = doc.querySelector(".markdown")!;
+      answer.insertBefore(preview, answer.children[1]!);
+    },
+  ]);
+  const boundary = restored!.markdownSegments.find(segment => segment.mutableReference)!;
+  expect(boundary.text).toBe("View report");
+  expect(boundary.linkTargets ?? []).toEqual([]);
+  const stream = new ChatGptMarkdownBuffer(undefined, 750);
+  const deltas = [
+    stream.observe(initial!.markdownSegments, 0),
+    stream.observe(initial!.markdownSegments, 750),
+    stream.observe(removed!.markdownSegments, 1500),
+    stream.observe(removed!.markdownSegments, 2250),
+    stream.observe(restored!.markdownSegments, 3000),
+    stream.observe(restored!.markdownSegments, 3750),
+  ];
+  expect(deltas).toEqual(["", "Intro.", "", "", "", ""]);
+  const finished = stream.finish();
+  expect(finished.markdown).toBe("Intro.\n\nView report\n\nPending tail.\n\nClosing.");
+  expect(deltas.join("") + finished.delta).toBe(finished.markdown);
+  const complete = new ChatGptMarkdownBuffer(undefined, 750, "complete");
+  expect(complete.observe(restored!.markdownSegments, 3750)).toBe("");
+  expect(complete.finish()).toEqual({ markdown: finished.markdown, delta: finished.markdown });
+});
+
+test("an unresolved list-item anchor gates its tail until stable hydration and survives remount and replay", async () => {
+  const html = `<section id="turn"><div class="markdown">
+    <p data-start="0" data-end="6">Intro.</p>
+    <ul data-start="8" data-end="48"><li id="reference" data-start="8" data-end="27"><a>Open report</a></li>
+    <li data-start="28" data-end="48">Second item</li></ul>
+    <p data-start="50" data-end="58">Closing.</p></div></section>`;
+  const [initial, hydrated, remounted] = await snapshots(html, [
+    doc => { doc.querySelector("#reference a")!.setAttribute("href", "https://example.com/report"); },
+    doc => { doc.getElementById("reference")!.outerHTML = doc.getElementById("reference")!.outerHTML; },
+  ]);
+  const pending = initial!.markdownSegments[1]!;
+  const linked = hydrated!.markdownSegments[1]!;
+  expect(pending.tag).toBe("ul:item");
+  expect(pending.streamable).toBeFalse();
+  expect(pending.linkTargets ?? []).toEqual([]);
+  expect(linked.linkTargets).toEqual([
+    { occurrence: 0, label: "Open report", href: "https://example.com/report", source: "anchor" },
+  ]);
+  expect(remounted!.markdownSegments[1]!.linkTargets).toEqual(linked.linkTargets);
+  const stream = new ChatGptMarkdownBuffer(undefined, 750);
+  const deltas = [
+    stream.observe(initial!.markdownSegments, 0),
+    stream.observe(initial!.markdownSegments, 750),
+    stream.observe(hydrated!.markdownSegments, 1000),
+    stream.observe(hydrated!.markdownSegments, 1749),
+    stream.observe(hydrated!.markdownSegments, 1750),
+    stream.observe(remounted!.markdownSegments, 2500),
+  ];
+  expect(deltas.slice(0, 4)).toEqual(["", "Intro.", "", ""]);
+  expect(deltas[4]).toBe("\n\n- [Open report](https://example.com/report)\n- Second item");
+  expect(deltas[5]).toBe("");
+  expect(stream.currentSnapshotIsConsistent()).toBeTrue();
+  const finished = stream.finish();
+  expect(finished.markdown).toBe("Intro.\n\n- [Open report](https://example.com/report)\n- Second item\n\nClosing.");
+  expect(deltas.join("") + finished.delta).toBe(finished.markdown);
+  const complete = new ChatGptMarkdownBuffer(undefined, 750, "complete");
+  expect(complete.observe(remounted!.markdownSegments, 2500)).toBe("");
+  expect(complete.finish()).toEqual({ markdown: finished.markdown, delta: finished.markdown });
+  expect(stream.observe(remounted!.markdownSegments, 3250)).toBe("");
+  expect(stream.currentSnapshotIsConsistent()).toBeTrue();
+  expect(stream.finish()).toEqual({ markdown: finished.markdown, delta: "" });
 });
 
 test("a removed preview cannot release its pending tail even if the prefix was still settling", async () => {

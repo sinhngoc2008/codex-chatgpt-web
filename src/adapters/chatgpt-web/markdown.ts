@@ -368,6 +368,21 @@ interface CommittedChatGptMarkdownSegment {
   sourceEnd?: number;
 }
 
+function sameLinkTargets(left: readonly ChatGptLinkTarget[] = [], right: readonly ChatGptLinkTarget[] = []): boolean {
+  return left.length === right.length && left.every((target, index) => {
+    const other = right[index]!;
+    return target.occurrence === other.occurrence && target.label === other.label
+      && target.href === other.href && target.source === other.source;
+  });
+}
+
+function snapshotSegment(segment: ChatGptMarkdownSegment): ChatGptMarkdownSegment {
+  return {
+    ...segment,
+    ...(segment.linkTargets ? { linkTargets: segment.linkTargets.map(target => ({ ...target })) } : {}),
+  };
+}
+
 export class ChatGptMarkdownConsistencyError extends Error {
   constructor(message: string, readonly diagnostic?: {
     reason: "text_changed" | "link_target_changed" | "block_order_changed" | "source_range_overlap" | "source_range_changed" | "unanchored_block";
@@ -425,7 +440,7 @@ export class ChatGptMarkdownBuffer {
       return "";
     }
     this.consistencyError = undefined;
-    this.latest = reconciled.map(segment => ({ ...segment }));
+    this.latest = reconciled.map(snapshotSegment);
     // A compaction summary is delivered atomically. Until finish(), edits and reordering
     // revise an undelivered draft rather than contradicting text already sent to Codex.
     if (this.delivery === "complete") return "";
@@ -449,9 +464,11 @@ export class ChatGptMarkdownBuffer {
         && previous.text === segment.text
         && previous.group === segment.group
         && previous.sourceStart === segment.sourceStart
-        && previous.sourceEnd === segment.sourceEnd;
+        && previous.sourceEnd === segment.sourceEnd
+        && Boolean(previous.mutableReference) === Boolean(segment.mutableReference)
+        && sameLinkTargets(previous.linkTargets, segment.linkTargets);
       this.candidates.set(candidateId, {
-        ...segment,
+        ...snapshotSegment(segment),
         changedAt: unchanged ? previous.changedAt : now,
         ...(segment.streamable ? {
           streamableAt: unchanged && previous.streamableAt !== undefined
@@ -541,7 +558,7 @@ export class ChatGptMarkdownBuffer {
         matchedCommitted.add(committedIndex);
         // Link destinations are answer content even when textContent remains identical.
         // Cosmetic DOM/formatting hydration still does not invalidate a committed paragraph.
-        if (JSON.stringify(committed.linkTargets ?? []) !== JSON.stringify(segment.linkTargets ?? [])) {
+        if (!sameLinkTargets(committed.linkTargets, segment.linkTargets)) {
           return this.changedCommittedBlockError("link_target_changed", segment, committed, observedIndex, committedIndex);
         }
         if (committed.sourceStart !== undefined && segment.sourceStart !== undefined
