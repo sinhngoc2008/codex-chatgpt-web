@@ -184,12 +184,19 @@ export function chatGptHtmlToMarkdown(html: string): string {
   return linkObsidianWikiLinks(turndown.turndown(preserveKatexSource(html))).trim();
 }
 
+export interface ChatGptLinkTarget {
+  occurrence: number;
+  label: string;
+  href: string;
+  source: "anchor" | "verified-reference";
+}
+
 export interface ChatGptMarkdownSegment {
   key: string;
   tag?: string;
   html: string;
   text: string;
-  linkTargets?: string[];
+  linkTargets?: ChatGptLinkTarget[];
   group?: string;
   sourceStart?: number;
   sourceEnd?: number;
@@ -207,7 +214,7 @@ interface CommittedChatGptMarkdownSegment {
   key: string;
   tag?: string;
   text: string;
-  linkTargets?: string[];
+  linkTargets?: ChatGptLinkTarget[];
   sourceStart?: number;
   sourceEnd?: number;
 }
@@ -509,7 +516,7 @@ export class ChatGptMarkdownBuffer {
       key: segment.key,
       ...(segment.tag ? { tag: segment.tag } : {}),
       text: segment.text,
-      ...(segment.linkTargets ? { linkTargets: [...segment.linkTargets] } : {}),
+      ...(segment.linkTargets ? { linkTargets: segment.linkTargets.map(target => ({ ...target })) } : {}),
       ...(segment.sourceStart !== undefined ? { sourceStart: segment.sourceStart } : {}),
       ...(segment.sourceEnd !== undefined ? { sourceEnd: segment.sourceEnd } : {}),
     };

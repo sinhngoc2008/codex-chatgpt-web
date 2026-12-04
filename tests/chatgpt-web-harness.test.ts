@@ -12,7 +12,7 @@ import { ChatGptBrowserWorker, type BrowserTurn } from "../src/adapters/chatgpt-
 import { chatGptConversationKey } from "../src/adapters/chatgpt-web/conversation-key";
 import { CHATGPT_TURN_REVISION_CONFLICT_MESSAGE, extractChatGptTurnEnvironment, extractChatGptTurnIdentity, extractChatGptTurnUserRevision, priorChatGptAbortedTurnIds } from "../src/adapters/chatgpt-web/environment";
 import { CHATGPT_WEB_ADAPTER_HEARTBEAT_MS, chatGptWebExecutionNamespace, chatGptWebTraceId, createChatGptWebAdapter } from "../src/adapters/chatgpt-web/index";
-import { chatGptHtmlToMarkdown, ChatGptMarkdownBuffer } from "../src/adapters/chatgpt-web/markdown";
+import { chatGptHtmlToMarkdown, ChatGptMarkdownBuffer, type ChatGptLinkTarget } from "../src/adapters/chatgpt-web/markdown";
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
 import {
   CODEX_ACTIVE_COMPACTION_REQUEST_MARKER,
@@ -2355,7 +2355,7 @@ describe("ChatGPT outer-native harness v4", () => {
   });
 
   test("repeated text cannot hide reordering, changed links, or ambiguous remounted history", () => {
-    const segment = (key: string, text: string, linkTargets: string[] = []) => ({
+    const segment = (key: string, text: string, linkTargets: ChatGptLinkTarget[] = []) => ({
       key, tag: "p", html: `<p>${text}</p>`, text, streamable: true, linkTargets,
     });
     for (const mode of ["reorder", "links", "ambiguous"]) {
@@ -2363,7 +2363,7 @@ describe("ChatGPT outer-native harness v4", () => {
       const original = [segment("a", "Same"), segment("b", "Middle"), segment("c", "Same")];
       buffer.observe(original, 0);
       const changed = mode === "reorder" ? [original[1]!, original[0]!]
-        : mode === "links" ? [original[0]!, original[1]!, segment("c", "Same", ["https://changed.example"])]
+        : mode === "links" ? [original[0]!, original[1]!, segment("c", "Same", [{ occurrence: 0, label: "Same", href: "https://changed.example", source: "anchor" }])]
         : [segment("remounted", "Same")];
       buffer.observe(changed, 1);
       expect(buffer.currentSnapshotIsConsistent()).toBeFalse();
