@@ -1273,6 +1273,7 @@ interface ChatGptResponseDomSnapshot {
   visibleText: string;
   fullHtml: string;
   markdownSegments: ChatGptMarkdownSegment[];
+  pendingMermaid: boolean;
   completionActionVisible: boolean;
   stoppedThinkingVisible: boolean;
   traceBlocks: ChatGptVisibleTraceBlock[];
@@ -1290,6 +1291,7 @@ const absentResponseDomSnapshot = (): ChatGptResponseDomSnapshot => ({
   visibleText: "",
   fullHtml: "",
   markdownSegments: [],
+  pendingMermaid: false,
   completionActionVisible: false,
   stoppedThinkingVisible: false,
   traceBlocks: [],
@@ -3930,6 +3932,39 @@ export class ChatGptBrowserWorker {
     }
   }
 
+  private async scrollResponseViewport(
+    responseTurn: Locator,
+    signal?: AbortSignal,
+    settle = false,
+  ): Promise<"moving" | "end" | "unavailable"> {
+    const step = () => withBrowserTurnAbort(responseTurn.evaluate(element => {
+      // Scroll the response's own viewport. A page may also contain independently
+      // scrolling sidebars, code blocks and tool panels.
+      let viewport: Element | null = element.parentElement;
+      while (viewport) {
+        const overflow = getComputedStyle(viewport).overflowY;
+        if (/^(auto|scroll|overlay)$/.test(overflow)
+          && viewport.clientHeight > 0 && viewport.scrollHeight > viewport.clientHeight + 1) break;
+        viewport = viewport.parentElement;
+      }
+      viewport ??= document.scrollingElement;
+      if (!viewport || viewport.clientHeight <= 0) return "unavailable" as const;
+      const bottom = viewport.scrollHeight - viewport.clientHeight;
+      if (bottom - viewport.scrollTop <= 1) return "end" as const;
+      // Overlap adjacent viewports so intersection-driven renderers have a chance
+      // to mount intermediate content rather than skipping straight to the footer.
+      viewport.scrollTo({ top: Math.min(bottom, viewport.scrollTop + Math.max(1, viewport.clientHeight * 0.8)), behavior: "instant" });
+      return "moving" as const;
+    }, undefined, { timeout: 1_000 }), signal).catch(error => {
+      if (signal?.aborted || responseTurn.page().isClosed()) throw error;
+      return "unavailable" as const;
+    });
+    const result = await step();
+    if (!settle || result !== "end") return result;
+    await withBrowserTurnAbort(new Promise(resolveSleep => setTimeout(resolveSleep, 100)), signal);
+    return step();
+  }
+
   private async responseDomSnapshot(
     responseTurn: Locator,
     cache?: ChatGptResponseDomCache,
@@ -4557,6 +4592,12 @@ export class ChatGptBrowserWorker {
           visibleText: answerContentRoots.map(markdownText).filter(Boolean).join("\n\n"),
           fullHtml: answerContentRoots.map(candidate => candidate.innerHTML).join(""),
           markdownSegments,
+          pendingMermaid: renderedRoots.some(candidate =>
+            Array.from(candidate.querySelectorAll("[data-chatgpt-mermaid-preview]")).some(preview =>
+              !preview.closest("pre, code")
+              && !preview.querySelector('pre, code, [data-markdown-copy="code-block"], .cm-content[data-language]'),
+            ),
+          ),
           completionActionVisible: completionAction !== undefined,
           stoppedThinkingVisible,
           traceBlocks,
@@ -5342,6 +5383,7 @@ export class ChatGptBrowserWorker {
       let internalObservationFaults = 0;
       let observedThisIteration = false;
       let completionFenceRevision: number | undefined;
+      let finalRenderingDeadline: number | undefined;
       for (;;) {
         // The heartbeat is a consumer callback, so it stays outside the observation-fault region:
         // a defect in the caller must not be retried as though the page could not be read.
@@ -5471,12 +5513,30 @@ export class ChatGptBrowserWorker {
         if (running || responseStreamActive) generation.progress();
         if (running) sawRunning = true;
         if (snapshot.responsePresent) {
+          const finalizing = !running && snapshot.completionActionVisible && !externalToolCallsInFlight;
+          if (finalizing) finalRenderingDeadline ??= Date.now() + 15_000;
+          else finalRenderingDeadline = undefined;
+          const scrollState = await this.scrollResponseViewport(responseTurn.locator, turn.abortSignal, finalizing);
+          if (finalizing || scrollState === "moving") {
+            // Scroll-triggered rendering can change the answer after the first DOM probe.
+            snapshot = await this.responseDomSnapshot(responseTurn.locator, responseDomCache);
+            if (!snapshot.responsePresent) {
+              await withBrowserTurnAbort(new Promise(resolveSleep => setTimeout(resolveSleep, 250)), turn.abortSignal);
+              continue;
+            }
+          }
+          const finalRenderingPending = finalRenderingDeadline !== undefined
+            && Date.now() < finalRenderingDeadline
+            && (scrollState === "moving" || snapshot.pendingMermaid);
           if (!capturedResponse) {
             capturedResponse = true;
             await diagnostics.capture(page, "response-visible");
           }
           const textDelta = (() => {
             try {
+              // A lazy diagram may insert source ahead of later prose. Hold that
+              // projection until it renders or the bounded final rendering pass ends.
+              if (snapshot.pendingMermaid && (!finalizing || finalRenderingPending)) return "";
               return markdownBuffer.observe(snapshot.markdownSegments);
             } catch (error) {
               return throwMarkdownConsistencyError(error);
@@ -5499,7 +5559,7 @@ export class ChatGptBrowserWorker {
           if (domError) throw chatGptResponseIncompleteError(domError);
           const completionReady = completionTracker.update({
             responsePresent: snapshot.responsePresent,
-            running,
+            running: running || finalRenderingPending,
             currentText: snapshot.visibleText,
             currentHtml: snapshot.fullHtml,
             completionActionVisible: snapshot.completionActionVisible,
@@ -5507,6 +5567,9 @@ export class ChatGptBrowserWorker {
           });
           if (!completionReady) completionFenceRevision = undefined;
           if (completionReady) {
+            if (scrollState === "moving") {
+              throw chatGptResponseIncompleteError("ChatGPT response viewport did not reach the bottom before the final rendering deadline");
+            }
             if (turn.completionFence) {
               if (completionFenceRevision === undefined) {
                 const revision = await turn.completionFence.begin();
@@ -5533,6 +5596,9 @@ export class ChatGptBrowserWorker {
             }
             if (snapshot.visibleText === "api_tool unavailable") {
               throw new Error("ChatGPT selected mode rejected the Codex Native MCP tool (api_tool unavailable)");
+            }
+            if (snapshot.pendingMermaid) {
+              console.warn(`[chatgpt-web] browser turn ${turn.traceId} completed with a Mermaid preview that did not expose its source`);
             }
             const final = (() => {
               try {
