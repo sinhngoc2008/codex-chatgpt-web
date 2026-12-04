@@ -27,6 +27,7 @@ import { parseDataUrl } from "../image";
 import {
   ChatGptMarkdownBuffer,
   ChatGptMarkdownConsistencyError,
+  type ChatGptLinkTarget,
   type ChatGptMarkdownSegment,
 } from "./markdown";
 import {
@@ -188,6 +189,9 @@ const CHATGPT_DOM_REVISION_ATTRIBUTES = [
   "data-markdown-text-tone",
   "disabled",
   "hidden",
+  "href",
+  "data-chatgpt-copy-reference",
+  "data-markdown-copy",
   "inert",
   "open",
   "role",
@@ -4083,12 +4087,31 @@ export class ChatGptBrowserWorker {
       const commentaryRoots = classified.commentaryRoots;
       const renderedRoots = classified.answerRoots;
       // CHATGPT_MARKDOWN_CONTENT_BEGIN
+      const referenceSelector = '[data-chatgpt-copy-reference][data-markdown-copy="contents"]';
+      const referenceScope = `a, button.behavior-btn.entity-underline, ${referenceSelector}`;
+      const literalCodeSelector = 'pre, code, [data-markdown-copy="code-block"]';
+      const hiddenReferenceSelector = '[hidden], [aria-hidden="true"], [data-markdown-copy="exclude"], .sr-only, [role="tooltip"]';
       const chatGptMarkdownContent = (
         markdownRoot: HTMLElement,
         onClone?: (original: HTMLElement, clone: HTMLElement) => void,
+        onReference?: (reference: HTMLElement) => void,
+        hasAnchorEvidence?: (anchor: HTMLElement) => boolean,
       ): HTMLElement => {
         const content = markdownRoot.cloneNode(true) as HTMLElement;
         onClone?.(markdownRoot, content);
+        const projectedReferences = new WeakSet<HTMLElement>();
+        const markReference = (reference: HTMLElement): void => {
+          projectedReferences.add(reference);
+          onReference?.(reference);
+        };
+        for (const candidate of [content, ...Array.from(content.querySelectorAll('[data-codex-link-occurrence]'))]) {
+          candidate.removeAttribute("data-codex-link-occurrence");
+        }
+        for (const anchor of Array.from(content.querySelectorAll("a"))) {
+          if (anchor.closest('[hidden], [aria-hidden="true"], [data-markdown-copy="exclude"], .sr-only, [role="tooltip"]')) {
+            anchor.remove();
+          }
+        }
         // A formula's visual and accessibility layers hydrate independently. Compare
         // its TeX source, just as Markdown conversion does, so cosmetic changes cannot
         // look like an edit to text already delivered to Codex.
@@ -4114,18 +4137,6 @@ export class ChatGptBrowserWorker {
           const children = Array.from(bodies[0]!.childNodes);
           card.textContent = "";
           for (const child of children) card.appendChild(child);
-        }
-        // #769 captured a resource preview changing its title to filename/type after
-        // surrounding prose was already delivered. This is a presentation control,
-        // not answer text. Preserve cards that expose an actual link destination.
-        const referenceSelector = '[data-chatgpt-copy-reference][data-markdown-copy="contents"]';
-        for (const card of [content, ...Array.from(content.querySelectorAll(referenceSelector))]
-          .filter(node => node.matches(referenceSelector) && !node.closest("pre, code"))) {
-          if (card.querySelector('[class~="group/resource-row"]') && !card.querySelector("a[href]")) {
-            // Keep the reference boundary even when its current view has no answer
-            // content: a download link may replace this preview on a later frame.
-            card.textContent = "";
-          }
         }
         // These are embedded renderers, not Markdown answer text. Their loading labels, controls
         // and plot axes change independently of generation (including after a later paragraph).
@@ -4159,11 +4170,14 @@ export class ChatGptBrowserWorker {
           // Observed file-reference controls have a label but no authoritative download URL.
           // Keep only their text; never carry button attributes or infer a link from the name.
           if (button.matches(".behavior-btn.entity-underline")
-            && !button.closest('[hidden], [aria-hidden="true"]')) {
-            for (const hidden of Array.from(button.querySelectorAll('[hidden], [aria-hidden="true"], .sr-only, [role="tooltip"]'))) {
+            && !button.closest(`${literalCodeSelector}, .katex, ${hiddenReferenceSelector}`)) {
+            for (const hidden of Array.from(button.querySelectorAll(hiddenReferenceSelector))) {
               hidden.remove();
             }
-            button.replaceWith(content.ownerDocument.createTextNode(button.textContent ?? ""));
+            const reference = content.ownerDocument.createElement("span");
+            reference.textContent = button.textContent ?? "";
+            markReference(reference);
+            button.replaceWith(reference);
           } else {
             button.remove();
           }
@@ -4202,6 +4216,28 @@ export class ChatGptBrowserWorker {
           pre.appendChild(code);
           if (pre !== block) block.appendChild(pre);
         }
+        // An unresolved resource card retains its existing mutable boundary. Its
+        // occurrence has no target until an actual anchor appears in that card.
+        for (const card of [content, ...Array.from(content.querySelectorAll<HTMLElement>(referenceSelector))]
+          .filter(node => node.matches(referenceSelector)
+            && !node.closest(`${literalCodeSelector}, .katex, ${hiddenReferenceSelector}`)).reverse()) {
+          const eligibleAnchors = Array.from(card.querySelectorAll("a")).filter(anchor =>
+            (hasAnchorEvidence?.(anchor) ?? true) && Boolean(anchor.textContent?.trim())
+            && !anchor.closest(`${literalCodeSelector}, .katex, ${hiddenReferenceSelector}`));
+          // #769: presentation-only preview rows can hydrate independently of prose.
+          // Evaluate surviving anchors after projection, retaining an empty mutable
+          // boundary until the card exposes an actual destination.
+          if (card.querySelector('[class~="group/resource-row"]')
+            && !eligibleAnchors.some(anchor => Boolean(anchor.getAttribute("href")?.trim()))) {
+            card.textContent = "";
+            markReference(card);
+            continue;
+          }
+          if (eligibleAnchors.length > 0
+            || Array.from(card.querySelectorAll<HTMLElement>(`span, ${referenceSelector}`))
+            .some(reference => projectedReferences.has(reference))) continue;
+          markReference(card);
+        }
         return content;
       };
       // ChatGPT may merge adjacent `.markdown` roots or virtualize an earlier prefix while a streamed
@@ -4214,7 +4250,7 @@ export class ChatGptBrowserWorker {
         text: string;
         pendingLinks: boolean;
         mutableReference: boolean;
-        linkTargets: string[];
+        linkTargets: ChatGptLinkTarget[];
         group?: string;
         sourceStart?: number;
         sourceEnd?: number;
@@ -4255,13 +4291,38 @@ export class ChatGptBrowserWorker {
         }
         return `dom:${registry.documentId}:${id}`;
       };
+      const anchorEvidence = new WeakMap<Node, string | null>();
+      const unresolvedReferences = new WeakSet<Node>();
       const rememberClone = (original: HTMLElement, clone: HTMLElement): void => {
         const source = document.createTreeWalker(original, NodeFilter.SHOW_ALL);
         const copied = document.createTreeWalker(clone, NodeFilter.SHOW_ALL);
+        const hiddenControls: Node[] = [];
         do {
           nodeKey(source.currentNode);
           registry.nodeIds.set(copied.currentNode, registry.nodeIds.get(source.currentNode)!);
+          const candidate = source.currentNode;
+          if (candidate instanceof HTMLElement && (candidate.matches(referenceScope)
+            || (candidate.closest(referenceScope) && !candidate.closest(".katex")))) {
+            if (!renderedInDom(candidate) || candidate.closest(hiddenReferenceSelector)) {
+              hiddenControls.push(copied.currentNode);
+            } else if (candidate.tagName === "A" && !candidate.closest(`${literalCodeSelector}, button, .katex`)) {
+              anchorEvidence.set(copied.currentNode, candidate.getAttribute("href"));
+            }
+          }
         } while (source.nextNode() && copied.nextNode());
+        for (const candidate of hiddenControls) candidate.parentNode?.removeChild(candidate);
+      };
+      const cloneSegmentNode = (node: Node): Node => {
+        const clone = node.cloneNode(true);
+        const source = document.createTreeWalker(node, NodeFilter.SHOW_ALL);
+        const copied = document.createTreeWalker(clone, NodeFilter.SHOW_ALL);
+        do {
+          if (anchorEvidence.has(source.currentNode)) {
+            anchorEvidence.set(copied.currentNode, anchorEvidence.get(source.currentNode)!);
+          }
+          if (unresolvedReferences.has(source.currentNode)) unresolvedReferences.add(copied.currentNode);
+        } while (source.nextNode() && copied.nextNode());
+        return clone;
       };
       let listGroupIndex = 0;
       const sourceRange = (candidate: Element): { sourceStart: number; sourceEnd: number } | undefined => {
@@ -4275,34 +4336,62 @@ export class ChatGptBrowserWorker {
           ? { sourceStart, sourceEnd }
           : undefined;
       };
-      const linkState = (element: HTMLElement): { pendingLinks: boolean; linkTargets: string[]; mutableReference: boolean } => {
+      const linkState = (element: HTMLElement): { pendingLinks: boolean; linkTargets: ChatGptLinkTarget[]; mutableReference: boolean } => {
         // ChatGPT may paint a link label before supplying its destination. An append-only
         // response cannot add that destination back after committing the label as plain text.
-        const anchors = [element, ...element.querySelectorAll<HTMLElement>("a")]
-          .filter(candidate => candidate.tagName === "A" && Boolean(candidate.textContent?.trim()));
+        const linkTargets: ChatGptLinkTarget[] = [];
+        let occurrence = 0;
+        let pendingLinks = false;
+        let mutableReference = false;
+        for (const candidate of [element, ...element.querySelectorAll<HTMLElement>(`a, span, ${referenceSelector}`)]) {
+          if (candidate.closest(`${literalCodeSelector}, .katex`)) continue;
+          if (candidate.matches(referenceSelector)) mutableReference = true;
+          if (unresolvedReferences.has(candidate)) {
+            candidate.setAttribute("data-codex-link-occurrence", String(occurrence++));
+            mutableReference = true;
+            continue;
+          }
+          const label = candidate.textContent?.trim();
+          if (!anchorEvidence.has(candidate) || !label) continue;
+          candidate.setAttribute("data-codex-link-occurrence", String(occurrence));
+          const href = anchorEvidence.get(candidate);
+          if (href?.trim()) linkTargets.push({ occurrence, label, href, source: "anchor" });
+          else pendingLinks = true;
+          occurrence++;
+        }
         return {
-          mutableReference: [element, ...element.querySelectorAll('[data-chatgpt-copy-reference][data-markdown-copy="contents"]')]
-            .some(node => node.matches('[data-chatgpt-copy-reference][data-markdown-copy="contents"]') && !node.closest("pre, code")),
-          pendingLinks: anchors.some(candidate => !candidate.getAttribute("href")?.trim()),
-          linkTargets: anchors.flatMap(candidate => {
-            const href = candidate.getAttribute("href");
-            return href?.trim() ? [href] : [];
-          }),
+          mutableReference,
+          pendingLinks,
+          linkTargets,
         };
       };
-      const appendBlockSegment = (child: HTMLElement) => {
+      // A card that owns the Markdown root has no serialized parent when its
+      // children are flattened. Carry its boundary onto the first existing
+      // segment, without changing the source node, tag or range of that segment.
+      const projectSegment = (element: HTMLElement, rootReference?: HTMLElement) => {
+        if (rootReference && unresolvedReferences.has(rootReference)) {
+          const shell = document.createElement("div");
+          shell.append(cloneSegmentNode(element));
+          unresolvedReferences.add(shell);
+          const links = linkState(shell);
+          return { html: shell.outerHTML, ...links };
+        }
+        const links = linkState(element);
+        return { html: element.outerHTML, ...links, mutableReference: links.mutableReference || rootReference !== undefined };
+      };
+      const appendBlockSegment = (child: HTMLElement, rootReference?: HTMLElement) => {
         const tag = child.tagName.toLowerCase();
         const childRange = sourceRange(child);
         const listItems = tag === "ol" || tag === "ul"
           ? [...child.children].filter(candidate => candidate.tagName === "LI") as HTMLElement[]
           : [];
         if (listItems.length === 0) {
+          const projection = projectSegment(child, rootReference);
           flattenedMarkdownSegments.push({
             nodeKey: nodeKey(child),
             tag,
-            html: child.outerHTML,
             text: markdownText(child),
-            ...linkState(child),
+            ...projection,
             ...childRange,
           });
           return;
@@ -4318,13 +4407,14 @@ export class ChatGptBrowserWorker {
           if (orderedStart !== undefined && Number.isFinite(orderedStart)) {
             shell.setAttribute("start", String(orderedStart + itemIndex));
           }
-          shell.append(item.cloneNode(true));
+          shell.append(cloneSegmentNode(item));
+          if (itemIndex === 0 && unresolvedReferences.has(child)) unresolvedReferences.add(shell);
+          const projection = projectSegment(shell, itemIndex === 0 ? rootReference : undefined);
           flattenedMarkdownSegments.push({
             nodeKey: nodeKey(item),
             tag: `${tag}:item`,
-            html: shell.outerHTML,
             text: markdownText(item),
-            ...linkState(item),
+            ...projection,
             group,
             ...sourceRange(item),
           });
@@ -4332,7 +4422,9 @@ export class ChatGptBrowserWorker {
       };
       let answerContentRoots: HTMLElement[];
       try {
-        answerContentRoots = renderedRoots.map(root => chatGptMarkdownContent(root, rememberClone));
+        answerContentRoots = renderedRoots.map(root => chatGptMarkdownContent(
+          root, rememberClone, reference => unresolvedReferences.add(reference), anchor => anchorEvidence.has(anchor),
+        ));
       } catch (error) {
         // Carry extraction failures as data: Playwright does not preserve custom
         // page Error names, and a failed DOM probe normally means "not observed".
@@ -4345,26 +4437,33 @@ export class ChatGptBrowserWorker {
         const children = [...markdownRoot.children] as HTMLElement[];
         const hasBlockChildren = children.some(child => blockMarkdownTags.has(child.tagName.toLowerCase()));
         if (!hasBlockChildren) {
-          if (markdownRoot.innerHTML.trim() || linkState(markdownRoot).mutableReference) flattenedMarkdownSegments.push({
+          const links = linkState(markdownRoot);
+          if (markdownRoot.innerHTML.trim() || links.mutableReference) flattenedMarkdownSegments.push({
             nodeKey: nodeKey(markdownRoot),
             tag: "root",
-            html: markdownRoot.innerHTML,
+            html: unresolvedReferences.has(markdownRoot) ? markdownRoot.outerHTML : markdownRoot.innerHTML,
             text: markdownText(markdownRoot),
-            ...linkState(markdownRoot),
+            ...links,
             ...sourceRange(markdownRoot),
           });
           return;
         }
 
+        const firstSegmentIndex = flattenedMarkdownSegments.length;
+        const rootReference = () => flattenedMarkdownSegments.length === firstSegmentIndex
+          && markdownRoot.matches(referenceSelector)
+          && !markdownRoot.closest(`${literalCodeSelector}, .katex, ${hiddenReferenceSelector}`)
+          ? markdownRoot : undefined;
         let inlineRun: Node[] = [];
         const flushInlineRun = () => {
           if (inlineRun.length === 0) return;
           const nodes = inlineRun;
           inlineRun = [];
           const shell = document.createElement("span");
-          nodes.forEach(node => shell.append(node.cloneNode(true)));
+          nodes.forEach(node => shell.append(cloneSegmentNode(node)));
           const text = markdownText(shell);
-          if (text || linkState(shell).mutableReference) {
+          const links = linkState(shell);
+          if (text || links.mutableReference) {
             const rangedElements = nodes.flatMap(node => node instanceof Element
               ? [node, ...node.querySelectorAll<HTMLElement>("[data-start][data-end]")]
               : []);
@@ -4374,9 +4473,8 @@ export class ChatGptBrowserWorker {
             flattenedMarkdownSegments.push({
               nodeKey: nodeKey(nodes[0]!),
               tag: "inline",
-              html: shell.outerHTML,
               text,
-              ...linkState(shell),
+              ...projectSegment(shell, rootReference()),
               ...(ranges.length > 0 ? {
                 sourceStart: Math.min(...ranges.map(range => range.sourceStart)),
                 sourceEnd: Math.max(...ranges.map(range => range.sourceEnd)),
@@ -4388,7 +4486,7 @@ export class ChatGptBrowserWorker {
         markdownRoot.childNodes.forEach((node) => {
           if (node instanceof HTMLElement && blockMarkdownTags.has(node.tagName.toLowerCase())) {
             flushInlineRun();
-            appendBlockSegment(node);
+            appendBlockSegment(node, rootReference());
             return;
           }
           inlineRun.push(node);

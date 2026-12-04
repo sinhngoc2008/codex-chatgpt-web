@@ -12,7 +12,7 @@ import { ChatGptBrowserWorker, type BrowserTurn } from "../src/adapters/chatgpt-
 import { chatGptConversationKey } from "../src/adapters/chatgpt-web/conversation-key";
 import { CHATGPT_TURN_REVISION_CONFLICT_MESSAGE, extractChatGptTurnEnvironment, extractChatGptTurnIdentity, extractChatGptTurnUserRevision, priorChatGptAbortedTurnIds } from "../src/adapters/chatgpt-web/environment";
 import { CHATGPT_WEB_ADAPTER_HEARTBEAT_MS, chatGptWebExecutionNamespace, chatGptWebTraceId, createChatGptWebAdapter } from "../src/adapters/chatgpt-web/index";
-import { chatGptHtmlToMarkdown, ChatGptMarkdownBuffer } from "../src/adapters/chatgpt-web/markdown";
+import { chatGptHtmlToMarkdown, ChatGptMarkdownBuffer, type ChatGptLinkTarget } from "../src/adapters/chatgpt-web/markdown";
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
 import {
   CODEX_ACTIVE_COMPACTION_REQUEST_MARKER,
@@ -1246,6 +1246,43 @@ describe("ChatGPT outer-native harness v4", () => {
     }
   });
 
+  test("Task 5 link-bearing completed turn replay delivers exact Markdown once", async () => {
+    const socketPath = brokerTestEndpoint(`cgw-link-replay-${process.pid}-${Date.now()}`);
+    const provider: CodexProviderConfig = {
+      adapter: "chatgpt-web", baseUrl: "browser://chatgpt-link-replay-test",
+      chatgptWeb: { brokerSocketPath: socketPath, localToolsEnabled: false, solAvailable: true, extraHighAvailable: true, proAvailable: true },
+    };
+    const chunks = ["Open [report](<C:/work/한", "글 (draft)/report.ts:19>) and [source](https://example.com/a?q=", "a%20b#details)."];
+    const expected = chunks.join("");
+    const worker = ChatGptBrowserWorker.forProvider(provider);
+    const originalRun = worker.run.bind(worker);
+    let browserStarts = 0;
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+      browserStarts += 1;
+      for (const chunk of chunks) turn.onTextDelta(chunk);
+      return expected;
+    };
+    try {
+      const request = rawWireRequest(environmentXml);
+      const original: AdapterEvent[] = [];
+      await createChatGptWebAdapter(provider).runTurn!(request, { headers: new Headers() }, event => original.push(event));
+      const replay: AdapterEvent[] = [];
+      await createChatGptWebAdapter(provider).runTurn!(request, { headers: new Headers() }, event => replay.push(event));
+      expect(browserStarts).toBe(1);
+      for (const events of [original, replay]) {
+        expect(events.filter((event): event is Extract<AdapterEvent, { type: "text_delta" }> => (
+          event.type === "text_delta" && event.phase === "final_answer"
+        )).map(event => event.text).join("")).toBe(expected);
+        expect(events.filter(event => event.type === "done")).toHaveLength(1);
+        expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
+      }
+      expect(replay).toEqual(original);
+    } finally {
+      (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+      await TurnBroker.forSocket(socketPath).close();
+    }
+  });
+
   test("an observer failure in the middle of a drained text batch loses no reconnect data", async () => {
     const provider: CodexProviderConfig = {
       adapter: "chatgpt-web",
@@ -2355,7 +2392,7 @@ describe("ChatGPT outer-native harness v4", () => {
   });
 
   test("repeated text cannot hide reordering, changed links, or ambiguous remounted history", () => {
-    const segment = (key: string, text: string, linkTargets: string[] = []) => ({
+    const segment = (key: string, text: string, linkTargets: ChatGptLinkTarget[] = []) => ({
       key, tag: "p", html: `<p>${text}</p>`, text, streamable: true, linkTargets,
     });
     for (const mode of ["reorder", "links", "ambiguous"]) {
@@ -2363,13 +2400,164 @@ describe("ChatGPT outer-native harness v4", () => {
       const original = [segment("a", "Same"), segment("b", "Middle"), segment("c", "Same")];
       buffer.observe(original, 0);
       const changed = mode === "reorder" ? [original[1]!, original[0]!]
-        : mode === "links" ? [original[0]!, original[1]!, segment("c", "Same", ["https://changed.example"])]
+        : mode === "links" ? [original[0]!, original[1]!, segment("c", "Same", [{ occurrence: 0, label: "Same", href: "https://changed.example", source: "anchor" }])]
         : [segment("remounted", "Same")];
       buffer.observe(changed, 1);
       expect(buffer.currentSnapshotIsConsistent()).toBeFalse();
       expect(() => buffer.finish()).toThrow();
     }
   });
+
+  const semanticReference = (href: string, occurrence = 0): ChatGptLinkTarget => ({
+    occurrence, label: "Source", href, source: "verified-reference",
+  });
+  const semanticReferenceSegment = (linkTargets?: ChatGptLinkTarget[]) => ({
+    key: "reference:0", tag: "p", sourceStart: 0, sourceEnd: 6,
+    html: '<p><span data-codex-link-occurrence="0">Source</span></p>',
+    text: "Source", streamable: true,
+    ...(linkTargets === undefined ? {} : { linkTargets }),
+  });
+
+  test("Task 4 semantic links reset the 750 ms stability window on metadata-only changes", () => {
+    const buffer = new ChatGptMarkdownBuffer(undefined, 750);
+    const a = semanticReferenceSegment([semanticReference("https://example.com/a")]);
+    const b = semanticReferenceSegment([semanticReference("https://example.com/b")]);
+    expect(buffer.observe([a], 0)).toBe("");
+    expect(buffer.observe([b], 749)).toBe("");
+    expect(buffer.observe([b], 750)).toBe("");
+    expect(buffer.observe([b], 1499)).toBe("[Source](https://example.com/b)");
+    expect(buffer.finish()).toEqual({ markdown: "[Source](https://example.com/b)", delta: "" });
+  });
+
+  test("Task 4 semantic links reject a committed metadata-only target change", () => {
+    const buffer = new ChatGptMarkdownBuffer(undefined, 0);
+    const a = semanticReferenceSegment([semanticReference("https://example.com/a")]);
+    const b = semanticReferenceSegment([semanticReference("https://example.com/b")]);
+    expect(buffer.observe([a], 0)).toBe("[Source](https://example.com/a)");
+    expect(buffer.observe([b], 1)).toBe("");
+    expect(buffer.currentSnapshotIsConsistent()).toBeFalse();
+    expect(() => buffer.finish()).toThrow(expect.objectContaining({
+      name: "ChatGptMarkdownConsistencyError",
+      diagnostic: expect.objectContaining({ reason: "link_target_changed" }),
+    }));
+  });
+
+  test.each(["reordered metadata", "swapped destinations"])(
+    "Task 4 semantic links preserve a list-item remount and reject %s", mode => {
+      const buffer = new ChatGptMarkdownBuffer(undefined, 0);
+      const a = semanticReference("https://example.com/a");
+      const b = semanticReference("https://example.com/b", 1);
+      const original = {
+        ...semanticReferenceSegment([a, b]), key: "old:li", tag: "li", group: "list", sourceEnd: 13,
+        html: '<ul><li><span data-codex-link-occurrence="0">Source</span> <span data-codex-link-occurrence="1">Source</span></li></ul>',
+        text: "Source Source",
+      };
+      const expected = "- [Source](https://example.com/a) [Source](https://example.com/b)";
+      expect(buffer.observe([original], 0)).toBe(expected);
+      const remounted = { ...original, key: "new:li", linkTargets: [{ ...a }, { ...b }] };
+      expect(buffer.observe([remounted], 1)).toBe("");
+      expect(buffer.currentSnapshotIsConsistent()).toBeTrue();
+      expect(buffer.finish()).toEqual({ markdown: expected, delta: "" });
+      expect(buffer.observe([remounted], 2)).toBe("");
+      expect(buffer.finish()).toEqual({ markdown: expected, delta: "" });
+      const linkTargets = mode === "reordered metadata" ? [b, a]
+        : [{ ...a, href: b.href }, { ...b, href: a.href }];
+      expect(buffer.observe([{ ...remounted, linkTargets }], 3)).toBe("");
+      expect(buffer.currentSnapshotIsConsistent()).toBeFalse();
+      expect(() => buffer.finish()).toThrow(expect.objectContaining({
+        diagnostic: expect.objectContaining({ reason: "link_target_changed" }),
+      }));
+    },
+  );
+
+  test("Task 4 semantic links treat absent and empty metadata equivalently before and after commitment", () => {
+    for (const [initial, subsequent] of [[undefined, []], [[], undefined]] as const) {
+      const buffer = new ChatGptMarkdownBuffer(undefined, 750);
+      const first = semanticReferenceSegment(initial === undefined ? undefined : [...initial]);
+      const second = semanticReferenceSegment(subsequent === undefined ? undefined : [...subsequent]);
+      expect(buffer.observe([first], 0)).toBe("");
+      expect(buffer.observe([second], 749)).toBe("");
+      expect(buffer.observe([second], 750)).toBe("Source");
+      expect(buffer.observe([first], 751)).toBe("");
+      expect(buffer.currentSnapshotIsConsistent()).toBeTrue();
+      expect(buffer.finish()).toEqual({ markdown: "Source", delta: "" });
+    }
+  });
+
+  test("Task 4 semantic links snapshot candidate metadata before caller mutation", () => {
+    const buffer = new ChatGptMarkdownBuffer(undefined, 750);
+    const target = semanticReference("https://example.com/a");
+    const segment = semanticReferenceSegment([target]);
+    expect(buffer.observe([segment], 0)).toBe("");
+    target.href = "https://example.com/b";
+    expect(buffer.observe([segment], 749)).toBe("");
+    expect(buffer.observe([segment], 750)).toBe("");
+    expect(buffer.observe([segment], 1499)).toBe("[Source](https://example.com/b)");
+  });
+
+  test("Task 4 semantic links compare field values independently of object property order", () => {
+    const buffer = new ChatGptMarkdownBuffer(undefined, 750);
+    const href = "https://example.com/a";
+    const original = semanticReferenceSegment([semanticReference(href)]);
+    const equivalent = semanticReferenceSegment([{ source: "verified-reference", href, label: "Source", occurrence: 0 }]);
+    expect(buffer.observe([original], 0)).toBe("");
+    expect(buffer.observe([equivalent], 750)).toBe("[Source](https://example.com/a)");
+    expect(buffer.observe([original], 751)).toBe("");
+    expect(buffer.currentSnapshotIsConsistent()).toBeTrue();
+  });
+
+  test("Task 4 semantic links snapshot complete-delivery metadata before caller mutation", () => {
+    const buffer = new ChatGptMarkdownBuffer(undefined, 750, "complete");
+    const target = semanticReference("https://example.com/a");
+    const segment = semanticReferenceSegment([target]);
+    expect(buffer.observe([segment], 0)).toBe("");
+    target.href = "https://example.com/b";
+    segment.linkTargets!.length = 0;
+    const expected = "[Source](https://example.com/a)";
+    expect(buffer.finish()).toEqual({ markdown: expected, delta: expected });
+  });
+
+  test("Task 4 semantic links snapshot committed metadata before caller mutation", () => {
+    const buffer = new ChatGptMarkdownBuffer(undefined, 0);
+    const target = semanticReference("https://example.com/a");
+    const segment = semanticReferenceSegment([target]);
+    expect(buffer.observe([segment], 0)).toBe("[Source](https://example.com/a)");
+    target.href = "https://example.com/b";
+    segment.linkTargets!.push(semanticReference("https://example.com/extra", 1));
+    const unchanged = semanticReferenceSegment([semanticReference("https://example.com/a")]);
+    expect(buffer.observe([unchanged], 1)).toBe("");
+    expect(buffer.currentSnapshotIsConsistent()).toBeTrue();
+    expect(buffer.finish()).toEqual({ markdown: "[Source](https://example.com/a)", delta: "" });
+    expect(buffer.observe([segment], 2)).toBe("");
+    expect(buffer.currentSnapshotIsConsistent()).toBeFalse();
+    expect(() => buffer.finish()).toThrow(expect.objectContaining({
+      diagnostic: expect.objectContaining({ reason: "link_target_changed" }),
+    }));
+  });
+
+  test.each(["hydrated", "unresolved", "disappeared"])(
+    "Task 4 semantic links keep the mutable reference suffix buffered when %s", mode => {
+      const prefix = { key: "intro", tag: "p", html: "<p>Intro.</p>", text: "Intro.", streamable: true };
+      const unresolved = { ...semanticReferenceSegment(), key: "reference", sourceStart: 8, sourceEnd: 14, mutableReference: true };
+      const tail = { key: "tail", tag: "p", html: "<p>Tail.</p>", text: "Tail.", streamable: true };
+      const resolved = { ...unresolved, mutableReference: false, linkTargets: [semanticReference("https://example.com/b")] };
+      const initial = [prefix, unresolved, tail];
+      const final = mode === "hydrated" ? [prefix, resolved, tail]
+        : mode === "disappeared" ? [prefix, tail] : initial;
+      const buffer = new ChatGptMarkdownBuffer(undefined, 750);
+      const complete = new ChatGptMarkdownBuffer(undefined, 750, "complete");
+      const deltas = [buffer.observe(initial, 0), buffer.observe(initial, 750), buffer.observe(final, 1500), buffer.observe(final, 2250)];
+      expect(deltas).toEqual(["", "Intro.", "", ""]);
+      const result = buffer.finish();
+      const expected = mode === "hydrated" ? "Intro.\n\n[Source](https://example.com/b)\n\nTail."
+        : mode === "disappeared" ? "Intro.\n\nTail." : "Intro.\n\nSource\n\nTail.";
+      expect(result.markdown).toBe(expected);
+      expect(deltas.join("") + result.delta).toBe(expected);
+      expect(complete.observe(initial, 0)).toBe("");
+      expect(complete.observe(final, 2250)).toBe("");
+      expect(complete.finish()).toEqual({ markdown: expected, delta: expected });
+    },
+  );
 
   test("fails closed when a DOM snapshot reverses ChatGPT source order", () => {
     const buffer = new ChatGptMarkdownBuffer(markdown => markdown, 0);

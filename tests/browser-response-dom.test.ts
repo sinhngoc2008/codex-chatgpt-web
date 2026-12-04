@@ -47,7 +47,9 @@ async function snapshots(html: string, changes: Array<(document: Document) => vo
       document: window.document, HTMLElement: window.HTMLElement, Element: window.Element,
       Node: window.Node, NodeFilter: window.NodeFilter, performance: { timeOrigin: 1 },
       getComputedStyle: (element: HTMLElement) => ({
-        display: element.style.display || "block", visibility: "visible", opacity: "1",
+        display: element.style.display || "block",
+        visibility: element.style.visibility || "visible",
+        opacity: element.style.opacity || "1",
       }),
       MutationObserver: class { observe() {} },
     });
@@ -196,14 +198,207 @@ test("keeps an unfinished hyperlink buffered and detects changed destinations af
   const page = (href: string) => `<section id="turn"><div class="markdown"><p data-start="0" data-end="99"><strong><a${href}>Open report</a></strong>.</p><p data-start="100" data-end="115">Next paragraph.</p></div></section>`;
   const buffer = new ChatGptMarkdownBuffer(markdown => markdown, 0);
   const pending = await snapshot(page(""));
+  expect(pending.markdownSegments[0]!.linkTargets ?? []).toEqual([]);
+  expect(pending.markdownSegments[0]!.streamable).toBeFalse();
   expect(buffer.observe(pending.markdownSegments, 0)).toBe("");
   const linked = await snapshot(page(' href="https://example.com/report#details"'));
+  expect(linked.markdownSegments[0]!.linkTargets).toEqual([
+    { occurrence: 0, label: "Open report", href: "https://example.com/report#details", source: "anchor" },
+  ]);
   expect(buffer.observe(linked.markdownSegments, 1000)).toBe("**[Open report](https://example.com/report#details)**.");
   expect(buffer.finish().markdown).toBe("**[Open report](https://example.com/report#details)**.\n\nNext paragraph.");
   const changed = await snapshot(page(' href="https://example.com/different"'));
   buffer.observe(changed.markdownSegments, 2000);
   expect(buffer.currentSnapshotIsConsistent()).toBeFalse();
   expect(() => buffer.finish()).toThrow("completed text block");
+});
+
+test("projection distinguishes duplicate link labels from identical plain prose", async () => {
+  const html = `<section id="turn"><div class="markdown"><p>report.pdf
+    <a href="C:/work/a/report.pdf:12">report.pdf</a>
+    <a href="C:/work/b/report.pdf:9"><code>report.pdf</code></a></p></div></section>`;
+  const [result] = await snapshots(html, [doc => {
+    const paragraph = doc.querySelector("p")!;
+    expect(paragraph.querySelectorAll("a").length).toBe(2);
+    expect(paragraph.querySelector("a code")!.textContent).toBe("report.pdf");
+    expect(paragraph.querySelectorAll("[data-codex-link-occurrence]").length).toBe(0);
+  }]);
+  expect(result!.markdownSegments).toHaveLength(1);
+  const segment = result!.markdownSegments[0]!;
+  expect(segment.linkTargets).toEqual([
+    { occurrence: 0, label: "report.pdf", href: "C:/work/a/report.pdf:12", source: "anchor" },
+    { occurrence: 1, label: "report.pdf", href: "C:/work/b/report.pdf:9", source: "anchor" },
+  ]);
+  expect(segment.html).toContain("<code>report.pdf</code>");
+  expect(segment.html.match(/data-codex-link-occurrence="\d+"/g)).toEqual([
+    'data-codex-link-occurrence="0"', 'data-codex-link-occurrence="1"',
+  ]);
+});
+
+test("link occurrences restart in split list items, inline runs and block roots", async () => {
+  const result = await snapshot(`<section id="turn">
+    <div class="markdown"><a href="https://example.com/root">Root</a></div>
+    <div class="markdown"><strong><a href="https://example.com/before">Before</a></strong>
+      <p><a href="https://example.com/block">Block</a></p>
+      <ol start="3" data-start="20" data-end="80">
+        <li data-start="20" data-end="49"><a href="https://example.com/first">First</a></li>
+        <li data-start="50" data-end="80"><em><a href="https://example.com/second">Second</a></em></li>
+      </ol><a href="https://example.com/after">After</a>
+    </div></section>`);
+  const segments = result.markdownSegments;
+  expect(segments.map(segment => segment.tag)).toEqual(["root", "inline", "p", "ol:item", "ol:item", "inline"]);
+  const labels = ["Root", "Before", "Block", "First", "Second", "After"];
+  for (const [index, segment] of segments.entries()) {
+    const label = labels[index]!;
+    expect(segment.linkTargets).toEqual([
+      { occurrence: 0, label, href: `https://example.com/${label.toLowerCase()}`, source: "anchor" },
+    ]);
+    expect(segment.html.match(/data-codex-link-occurrence="\d+"/g)).toEqual(['data-codex-link-occurrence="0"']);
+  }
+  expect(segments[3]!.group).toBeDefined();
+  expect(segments[4]!.group).toBe(segments[3]!.group);
+  expect(segments[3]!.sourceStart).toBe(20);
+  expect(segments[4]!.sourceStart).toBe(50);
+  expect(segments[3]!.html).toContain('start="3"');
+  expect(segments[4]!.html).toContain('start="4"');
+});
+
+test("page-supplied occurrence markers and unverified controls cannot supply link targets", async () => {
+  const html = `<section id="turn"><div class="markdown"><p>
+    <span data-codex-link-occurrence="0">Same label</span>
+    <a data-codex-link-occurrence="99" href="https://example.com/real">Same label</a>
+    <button class="behavior-btn entity-underline" href="https://example.com/fake" data-codex-link-occurrence="0">Fake link</button>
+    <button class="behavior-btn entity-underline">Label only</button>
+    <a hidden href="https://example.com/hidden">Hidden link</a>
+    <a aria-hidden="true" href="https://example.com/aria-hidden">Hidden link</a>
+    </p></div></section><section><div class="markdown"><a href="https://example.com/other-turn">Other turn</a></div></section>`;
+  const [result] = await snapshots(html, [doc => {
+    expect(doc.querySelector('span[data-codex-link-occurrence="0"]')!.textContent).toBe("Same label");
+    expect(doc.querySelector('a[data-codex-link-occurrence="99"]')!.getAttribute("href")).toBe("https://example.com/real");
+    expect(doc.querySelector('button[href]')!.getAttribute("href")).toBe("https://example.com/fake");
+  }]);
+  expect(result!.markdownSegments).toHaveLength(1);
+  const segment = result!.markdownSegments[0]!;
+  expect(segment.linkTargets).toEqual([
+    { occurrence: 0, label: "Same label", href: "https://example.com/real", source: "anchor" },
+  ]);
+  expect(segment.html).toContain("<span>Same label</span>");
+  expect(segment.html).not.toContain('data-codex-link-occurrence="99"');
+  expect(segment.html).not.toContain("https://example.com/fake");
+  expect(segment.text).toContain("Fake link");
+  expect(segment.text).toContain("Label only");
+  expect(segment.text).not.toContain("Other turn");
+});
+
+test("an unresolved anchor reserves its occurrence before a resolved anchor", async () => {
+  const result = await snapshot(`<section id="turn"><div class="markdown">
+    <p><a>Pending</a> and <a href="https://example.com/ready">Ready</a></p><p>Tail.</p>
+  </div></section>`);
+  const segment = result.markdownSegments[0]!;
+  expect(segment.streamable).toBeFalse();
+  expect(segment.linkTargets).toEqual([
+    { occurrence: 1, label: "Ready", href: "https://example.com/ready", source: "anchor" },
+  ]);
+  expect(segment.html.match(/data-codex-link-occurrence="\d+"/g)).toEqual([
+    'data-codex-link-occurrence="0"', 'data-codex-link-occurrence="1"',
+  ]);
+});
+
+test("reference projection excludes CSS-hidden labels and controls", async () => {
+  const result = await snapshot(`<section id="turn"><div class="markdown">
+    <p><button class="behavior-btn entity-underline"><span style="display:none">hidden-display.pdf</span><span style="visibility:hidden">hidden-visibility.pdf</span><span style="opacity:0">hidden-opacity.pdf</span>report.pdf</button></p>
+    <div data-chatgpt-copy-reference="0" data-markdown-copy="contents"><span style="display:none">hidden-card.pdf</span><span style="visibility:hidden">hidden-card-label</span>View report</div>
+    <p>Done.<button class="behavior-btn entity-underline" style="display:none">hidden-button.pdf</button><button class="behavior-btn entity-underline" style="visibility:hidden">hidden-button-label</button><button class="behavior-btn entity-underline" style="opacity:0">hidden-button-opacity</button></p>
+  </div></section>`);
+  expect(result.markdownSegments.map(segment => segment.text)).toEqual(["report.pdf", "View report", "Done."]);
+  for (const segment of result.markdownSegments.slice(0, 2)) {
+    expect(segment.mutableReference).toBeTrue();
+    expect(segment.linkTargets).toEqual([]);
+    expect(segment.html.match(/data-codex-link-occurrence="\d+"/g)).toEqual(['data-codex-link-occurrence="0"']);
+  }
+  expect(result.markdownSegments[2]!.mutableReference).toBeUndefined();
+  expect(result.markdownSegments[2]!.html).not.toContain("data-codex-link-occurrence");
+  expect(result.fullHtml).not.toContain("hidden-");
+});
+
+test("literal code and KaTeX exclude link evidence and entity control labels", async () => {
+  const result = await snapshot(`<section id="turn"><div class="markdown">
+    <div data-markdown-copy="code-block"><div class="cm-content" data-language="python"><div class="cm-line">print(<a href="https://example.com/editor">1</a>)<button class="behavior-btn entity-underline">editor-control.pdf</button></div></div></div>
+    <pre><code class="language-python">print(<a href="https://example.com/pre">2</a>)<button class="behavior-btn entity-underline">pre-control.pdf</button></code></pre>
+    <p><code><a href="https://example.com/inline">literal</a><button class="behavior-btn entity-underline">inline-control.pdf</button></code> <span class="katex"><span class="katex-mathml"><math><semantics><annotation encoding="application/x-tex">x_1</annotation></semantics></math></span><span class="katex-html"><a href="https://example.com/math">rendered formula</a><button class="behavior-btn entity-underline">math-control.pdf</button></span></span> <a href="https://example.com/real">Real link</a></p>
+  </div></section>`);
+  const [editor, pre, prose] = result.markdownSegments;
+  expect(editor!.text).toBe("print(1)");
+  expect(pre!.text).toBe("print(2)");
+  expect(prose!.text).toBe("literal x_1 Real link");
+  for (const segment of [editor!, pre!]) {
+    expect(segment.linkTargets).toEqual([]);
+    expect(segment.mutableReference).toBeUndefined();
+    expect(segment.html).not.toContain("data-codex-link-occurrence");
+  }
+  expect(prose!.linkTargets).toEqual([
+    { occurrence: 0, label: "Real link", href: "https://example.com/real", source: "anchor" },
+  ]);
+  expect(prose!.mutableReference).toBeUndefined();
+  expect(prose!.html.match(/data-codex-link-occurrence="\d+"/g)).toEqual(['data-codex-link-occurrence="0"']);
+  expect(result.fullHtml).not.toContain("-control.pdf");
+});
+
+test("a resource card owning a Markdown root preserves block identities through hydration", async () => {
+  const html = `<section id="turn"><div class="markdown"><p>Intro.</p></div>
+    <div class="markdown" data-chatgpt-copy-reference="0" data-markdown-copy="contents"><p id="label" data-start="10" data-end="20">View report</p><p data-start="21" data-end="30">Details.</p></div>
+    <div class="markdown"><p>Done.</p></div></section>`;
+  const [before, after] = await snapshots(html, [doc => {
+    doc.getElementById("label")!.innerHTML = '<a href="https://example.com/report">Download report</a>';
+  }]);
+  for (const frame of [before!, after!]) {
+    expect(frame.markdownSegments.map(segment => segment.tag)).toEqual(["p", "p", "p", "p"]);
+    expect(frame.markdownSegments.slice(1, 3).map(segment => [segment.sourceStart, segment.sourceEnd])).toEqual([[10, 20], [21, 30]]);
+  }
+  expect(before!.markdownSegments.map(segment => segment.key)).toEqual(after!.markdownSegments.map(segment => segment.key));
+  expect(before!.markdownSegments[1]!.linkTargets).toEqual([]);
+  expect(after!.markdownSegments[1]!.linkTargets).toEqual([
+    { occurrence: 0, label: "Download report", href: "https://example.com/report", source: "anchor" },
+  ]);
+});
+
+test("a resource card with only a literal-code anchor retains an unresolved occurrence", async () => {
+  const result = await snapshot(`<section id="turn"><div class="markdown">
+    <div data-chatgpt-copy-reference="0" data-markdown-copy="contents">View <code><a href="https://example.com/literal">report.pdf</a></code></div>
+    <p>Done.</p></div></section>`);
+  const segment = result.markdownSegments[0]!;
+  expect(segment.text).toBe("View report.pdf");
+  expect(segment.mutableReference).toBeTrue();
+  expect(segment.linkTargets).toEqual([]);
+  expect(segment.html.match(/data-codex-link-occurrence="\d+"/g)).toEqual(['data-codex-link-occurrence="0"']);
+  expect(segment.html).not.toMatch(/<a\b[^>]*data-codex-link-occurrence/);
+});
+
+test("resource preview rows with ineligible anchors retain an empty mutable boundary", async () => {
+  const row = (content: string) => `<span class="group/resource-row">${content}</span>`;
+  const html = `<section id="turn"><div class="markdown"><p>Intro.</p>
+    <div id="preview" data-chatgpt-copy-reference="0" data-markdown-copy="contents">${row('report.pdf PDF<code><a href="https://example.com/literal">literal</a></code>')}</div>
+    <p>Done.</p></div></section>`;
+  const [literal, button, resolved] = await snapshots(html, [
+    doc => { doc.getElementById("preview")!.innerHTML = row('report.pdf PDF<button><a href="https://example.com/button">Nested anchor</a></button>'); },
+    doc => { doc.getElementById("preview")!.innerHTML = row('<a href="https://example.com/report">Download report</a>'); },
+  ]);
+  for (const frame of [literal!, button!]) {
+    expect(frame.markdownSegments.map(segment => segment.text)).toEqual(["Intro.", "", "Done."]);
+    const boundary = frame.markdownSegments[1]!;
+    expect(boundary.mutableReference).toBeTrue();
+    expect(boundary.linkTargets ?? []).toEqual([]);
+    expect(frame.fullHtml).not.toContain("report.pdf");
+    expect(frame.fullHtml).not.toContain("https://example.com/");
+  }
+  expect(resolved!.markdownSegments[1]!.linkTargets).toEqual([
+    { occurrence: 0, label: "Download report", href: "https://example.com/report", source: "anchor" },
+  ]);
+  const buffer = new ChatGptMarkdownBuffer(undefined, 0);
+  expect(buffer.observe(literal!.markdownSegments, 0)).toBe("Intro.");
+  expect(buffer.observe(button!.markdownSegments, 1)).toBe("");
+  expect(buffer.observe(resolved!.markdownSegments, 2)).toBe("");
+  expect(buffer.finish().markdown).toBe("Intro.\n\n[Download report](https://example.com/report)\n\nDone.");
 });
 
 test("observed resource preview hydration cannot rewrite delivered answer text", async () => {
@@ -565,13 +760,118 @@ test("mutable references buffer from the preview while preceding paragraphs keep
     doc => { doc.getElementById("preview")!.innerHTML = '<span class="group/resource-row">report.pdfPDF</span>'; },
     doc => { doc.getElementById("preview")!.innerHTML = '<span class="group/resource-row"><a href="https://example.com/report">Download report</a></span>'; },
   ]);
+  for (const frame of frames.slice(0, 3)) {
+    const reference = frame.markdownSegments.find(segment => segment.mutableReference)!;
+    expect(reference).toBeDefined();
+    expect(reference.linkTargets ?? []).toEqual([]);
+  }
+  const unresolved = frames[0]!.markdownSegments.find(segment => segment.mutableReference)!;
+  expect(unresolved.text).toBe("View");
+  expect(unresolved.html).toContain('data-codex-link-occurrence="0"');
+  const resolved = frames[3]!.markdownSegments.find(segment => segment.mutableReference)!;
+  expect(resolved.linkTargets).toEqual([
+    { occurrence: 0, label: "Download report", href: "https://example.com/report", source: "anchor" },
+  ]);
   const buffer = new ChatGptMarkdownBuffer(undefined, 0);
-  expect(buffer.observe(frames[0]!.markdownSegments, 0)).toBe("Intro.");
-  for (const frame of frames.slice(1)) expect(buffer.observe(frame.markdownSegments, 1)).toBe("");
-  expect(buffer.finish()).toEqual({
+  const prefix = buffer.observe(frames[0]!.markdownSegments, 0);
+  expect(prefix).toBe("Intro.");
+  let streamed = prefix;
+  for (const [index, frame] of frames.slice(1).entries()) {
+    const delta = buffer.observe(frame.markdownSegments, index + 1);
+    expect(delta).toBe("");
+    streamed += delta;
+  }
+  const finished = buffer.finish();
+  expect(finished).toEqual({
     markdown: "Intro.\n\n[Download report](https://example.com/report)\n\nClosing note.",
     delta: "\n\n[Download report](https://example.com/report)\n\nClosing note.",
   });
+  const complete = new ChatGptMarkdownBuffer(undefined, 0, "complete");
+  for (const [index, frame] of frames.entries()) expect(complete.observe(frame.markdownSegments, index)).toBe("");
+  expect(complete.finish()).toEqual({ markdown: finished.markdown, delta: finished.markdown });
+  expect(streamed + finished.delta).toBe(finished.markdown);
+  expect(buffer.observe(frames[3]!.markdownSegments, 10)).toBe("");
+  expect(buffer.currentSnapshotIsConsistent()).toBeTrue();
+  expect(buffer.finish()).toEqual({ markdown: finished.markdown, delta: "" });
+});
+
+test("a permanently unresolved preview delivers only its visible label after the stable prefix", async () => {
+  const html = `<section id="turn"><div class="markdown"><p>Intro.</p>
+    <div id="preview" data-chatgpt-copy-reference="0" data-markdown-copy="contents">View report</div>
+    <p>Pending tail.</p><p>Closing.</p></div></section>`;
+  const [initial, removed, restored] = await snapshots(html, [
+    doc => { doc.getElementById("preview")!.remove(); },
+    doc => {
+      const preview = doc.createElement("div");
+      preview.setAttribute("data-chatgpt-copy-reference", "0");
+      preview.setAttribute("data-markdown-copy", "contents");
+      preview.textContent = "View report";
+      const answer = doc.querySelector(".markdown")!;
+      answer.insertBefore(preview, answer.children[1]!);
+    },
+  ]);
+  const boundary = restored!.markdownSegments.find(segment => segment.mutableReference)!;
+  expect(boundary.text).toBe("View report");
+  expect(boundary.linkTargets ?? []).toEqual([]);
+  const stream = new ChatGptMarkdownBuffer(undefined, 750);
+  const deltas = [
+    stream.observe(initial!.markdownSegments, 0),
+    stream.observe(initial!.markdownSegments, 750),
+    stream.observe(removed!.markdownSegments, 1500),
+    stream.observe(removed!.markdownSegments, 2250),
+    stream.observe(restored!.markdownSegments, 3000),
+    stream.observe(restored!.markdownSegments, 3750),
+  ];
+  expect(deltas).toEqual(["", "Intro.", "", "", "", ""]);
+  const finished = stream.finish();
+  expect(finished.markdown).toBe("Intro.\n\nView report\n\nPending tail.\n\nClosing.");
+  expect(deltas.join("") + finished.delta).toBe(finished.markdown);
+  const complete = new ChatGptMarkdownBuffer(undefined, 750, "complete");
+  expect(complete.observe(restored!.markdownSegments, 3750)).toBe("");
+  expect(complete.finish()).toEqual({ markdown: finished.markdown, delta: finished.markdown });
+});
+
+test("an unresolved list-item anchor gates its tail until stable hydration and survives remount and replay", async () => {
+  const html = `<section id="turn"><div class="markdown">
+    <p data-start="0" data-end="6">Intro.</p>
+    <ul data-start="8" data-end="48"><li id="reference" data-start="8" data-end="27"><a>Open report</a></li>
+    <li data-start="28" data-end="48">Second item</li></ul>
+    <p data-start="50" data-end="58">Closing.</p></div></section>`;
+  const [initial, hydrated, remounted] = await snapshots(html, [
+    doc => { doc.querySelector("#reference a")!.setAttribute("href", "https://example.com/report"); },
+    doc => { doc.getElementById("reference")!.outerHTML = doc.getElementById("reference")!.outerHTML; },
+  ]);
+  const pending = initial!.markdownSegments[1]!;
+  const linked = hydrated!.markdownSegments[1]!;
+  expect(pending.tag).toBe("ul:item");
+  expect(pending.streamable).toBeFalse();
+  expect(pending.linkTargets ?? []).toEqual([]);
+  expect(linked.linkTargets).toEqual([
+    { occurrence: 0, label: "Open report", href: "https://example.com/report", source: "anchor" },
+  ]);
+  expect(remounted!.markdownSegments[1]!.linkTargets).toEqual(linked.linkTargets);
+  const stream = new ChatGptMarkdownBuffer(undefined, 750);
+  const deltas = [
+    stream.observe(initial!.markdownSegments, 0),
+    stream.observe(initial!.markdownSegments, 750),
+    stream.observe(hydrated!.markdownSegments, 1000),
+    stream.observe(hydrated!.markdownSegments, 1749),
+    stream.observe(hydrated!.markdownSegments, 1750),
+    stream.observe(remounted!.markdownSegments, 2500),
+  ];
+  expect(deltas.slice(0, 4)).toEqual(["", "Intro.", "", ""]);
+  expect(deltas[4]).toBe("\n\n- [Open report](https://example.com/report)\n- Second item");
+  expect(deltas[5]).toBe("");
+  expect(stream.currentSnapshotIsConsistent()).toBeTrue();
+  const finished = stream.finish();
+  expect(finished.markdown).toBe("Intro.\n\n- [Open report](https://example.com/report)\n- Second item\n\nClosing.");
+  expect(deltas.join("") + finished.delta).toBe(finished.markdown);
+  const complete = new ChatGptMarkdownBuffer(undefined, 750, "complete");
+  expect(complete.observe(remounted!.markdownSegments, 2500)).toBe("");
+  expect(complete.finish()).toEqual({ markdown: finished.markdown, delta: finished.markdown });
+  expect(stream.observe(remounted!.markdownSegments, 3250)).toBe("");
+  expect(stream.currentSnapshotIsConsistent()).toBeTrue();
+  expect(stream.finish()).toEqual({ markdown: finished.markdown, delta: "" });
 });
 
 test("a removed preview cannot release its pending tail even if the prefix was still settling", async () => {

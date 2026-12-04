@@ -66,10 +66,156 @@ turndown.addRule("preserveKatexSource", {
   },
 });
 
-function preserveKatexSource(html: string): string | HTMLElement {
-  if (!html.includes("katex")) return html;
+function detachedMarkdownRoot(html: string): HTMLElement {
   const root = createDocument().createElement("div");
   root.innerHTML = html;
+  return root;
+}
+
+function safeDestinationSyntax(href: string): boolean {
+  return Boolean(href && href === href.trim() && !/[\u0000-\u001f\u007f<>]/.test(href)
+    && !/^(?:javascript|vbscript|data):/i.test(href.replace(/[\u0000-\u0020\u007f]/g, "")));
+}
+
+function safeReferenceDestination(href: string): boolean {
+  if (!safeDestinationSyntax(href)) return false;
+  if (/^[a-z]:[\\/]/i.test(href) || /^\/[^/]/.test(href)) return true;
+  if (!/^(?:https?|file):\/\//i.test(href)) return false;
+  try {
+    const url = new URL(href);
+    return url.protocol === "file:" ? Boolean(url.pathname && url.pathname !== "/") : Boolean(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+const markdownEntityReference = /&(?=(?:#[xX]?[\da-fA-F]+|[a-zA-Z][a-zA-Z\d]*);)/g;
+
+function escapeMarkdownEntities(value: string): string {
+  return value.replace(markdownEntityReference, "&amp;");
+}
+
+function literalLinkLabel(value: string): string {
+  return escapeMarkdownEntities(value).replaceAll("[", "&#91;").replaceAll("]", "&#93;");
+}
+
+function protectWikiBrackets(value: string): string {
+  return value.replace(/\[{2,}|\]{2,}/g, brackets => literalLinkLabel(brackets));
+}
+
+// Turndown's default link rule leaves spaces unescaped and treats backslashes
+// as Markdown escapes. Angle destinations preserve these original targets.
+turndown.addRule("preserveComplexAnchorDestination", {
+  filter: node => node.nodeName === "A" && Boolean(node.getAttribute("href")),
+  replacement: (content, node) => {
+    const anchor = node as HTMLElement;
+    const rawHref = anchor.getAttribute("href")!;
+    if (!safeDestinationSyntax(rawHref)) return content;
+    // Markdown decodes entity references in destinations. Escape their leading
+    // ampersand so the renderer sees the original literal sequence.
+    const href = protectWikiBrackets(escapeMarkdownEntities(rawHref.replaceAll("\\", "\\\\")));
+    const destination = /[\s()\\]/.test(rawHref) ? `<${href}>` : href;
+    const title = anchor.getAttribute("title")?.replace(/\s+/g, " ").trim();
+    const escapedTitle = title && protectWikiBrackets(escapeMarkdownEntities(title.replaceAll("\\", "\\\\").replaceAll('"', '\\"')));
+    return `[${content}](${destination}${escapedTitle ? ` "${escapedTitle}"` : ""})`;
+  },
+});
+
+function restoreVerifiedReferences(html: string, targets: readonly ChatGptLinkTarget[]): string | HTMLElement {
+  if (!targets.some(target => target.source === "verified-reference")) return html;
+  const root = detachedMarkdownRoot(html);
+  const markers = Array.from(root.querySelectorAll<HTMLElement>("[data-codex-link-occurrence]"));
+  // The occurrence must be both unique and in its original segment-local order.
+  const markerCounts = new Map<string, number>();
+  for (const marker of markers) {
+    const occurrence = marker.getAttribute("data-codex-link-occurrence")!;
+    markerCounts.set(occurrence, (markerCounts.get(occurrence) ?? 0) + 1);
+  }
+  const targetsByOccurrence = new Map<number, ChatGptLinkTarget[]>();
+  for (const target of targets) {
+    const matches = targetsByOccurrence.get(target.occurrence) ?? [];
+    matches.push(target);
+    targetsByOccurrence.set(target.occurrence, matches);
+  }
+  for (const [index, marker] of markers.entries()) {
+    const occurrence = marker.getAttribute("data-codex-link-occurrence")!;
+    if (occurrence !== String(index) || markerCounts.get(occurrence) !== 1) continue;
+    const matches = targetsByOccurrence.get(index);
+    if (matches?.length !== 1) continue;
+    const target = matches[0]!;
+    if (target.source !== "verified-reference" || !target.label || marker.textContent?.trim() !== target.label
+      || !safeReferenceDestination(target.href) || marker.tagName !== "SPAN"
+      || marker.closest('a, pre, code, .katex, button, [data-markdown-copy="code-block"], [hidden], [aria-hidden="true"]')
+      || marker.querySelector("a, [data-codex-link-occurrence]")) continue;
+    const anchor = root.ownerDocument.createElement("a");
+    anchor.setAttribute("href", target.href);
+    while (marker.firstChild) anchor.appendChild(marker.firstChild);
+    marker.replaceWith(anchor);
+  }
+  return root;
+}
+
+const inlineTextBoundary = "address, article, aside, blockquote, br, dd, div, dl, dt, figure, figcaption, footer, h1, h2, h3, h4, h5, h6, header, hr, li, main, nav, ol, p, section, table, td, th, ul, a, code, pre, .katex";
+
+function precedingInlineText(anchor: Element, root: HTMLElement): Node | undefined {
+  let cursor: Node = anchor;
+  while (cursor !== root) {
+    if (cursor.previousSibling) {
+      cursor = cursor.previousSibling;
+      while (cursor.nodeType === 1) {
+        if ((cursor as Element).matches(inlineTextBoundary)) return undefined;
+        if (!cursor.lastChild) break;
+        cursor = cursor.lastChild;
+      }
+      if (cursor.nodeType === 3 && cursor.nodeValue) return cursor;
+    } else {
+      const parent = cursor.parentNode;
+      if (!parent || parent === root || (parent.nodeType === 1 && (parent as Element).matches(inlineTextBoundary))) return undefined;
+      cursor = parent;
+    }
+  }
+  return undefined;
+}
+
+function preserveLinkLabelLiterals(html: string | HTMLElement): string | HTMLElement {
+  if (typeof html === "string" && !/<a\b|data-codex-link-occurrence/i.test(html)) return html;
+  const root = typeof html === "string" ? detachedMarkdownRoot(html) : html;
+  const literalContext = "code, pre, .katex, button";
+  const labels = 'a[href]:not([href=""]), span[data-codex-link-occurrence], a[data-codex-link-occurrence]:not([href]), a[data-codex-link-occurrence][href=""]';
+  const encoded = new Set<Node>();
+  const visit = (node: Node) => {
+    if (node.nodeType === 3) {
+      if (!encoded.has(node)) {
+        node.nodeValue = literalLinkLabel(node.nodeValue ?? "");
+        encoded.add(node);
+      }
+    } else if (node.nodeType === 1 && !(node as Element).matches(literalContext)) {
+      for (const child of Array.from(node.childNodes)) visit(child);
+    }
+  };
+  for (const label of Array.from(root.querySelectorAll(labels))) {
+    if (label.matches("a") && label.closest("code, pre")) {
+      // Literal code uses its text, including any anchor-shaped DOM children.
+      label.replaceWith(root.ownerDocument.createTextNode(label.textContent ?? ""));
+      continue;
+    }
+    if (label.closest(literalContext)) continue;
+    if (label.matches('a[href]:not([href=""])')) {
+      // A literal exclamation mark immediately before a link would turn it
+      // into Markdown image syntax. Encode only that punctuation in prose.
+      const previous = precedingInlineText(label, root);
+      if (previous?.nodeType === 3 && previous.nodeValue?.endsWith("!")) {
+        previous.nodeValue = previous.nodeValue.slice(0, -1) + "&#33;";
+      }
+    }
+    visit(label);
+  }
+  return root;
+}
+
+function preserveKatexSource(html: string | HTMLElement): string | HTMLElement {
+  if (typeof html === "string" && !html.includes("katex")) return html;
+  const root = typeof html === "string" ? detachedMarkdownRoot(html) : html;
   for (const math of Array.from(root.querySelectorAll(".katex"))) {
     if (math.closest("pre, code")) continue;
     const sources = math.querySelectorAll('annotation[encoding="application/x-tex"]');
@@ -152,6 +298,11 @@ function linkObsidianWikiLinks(markdown: string): string {
         index = end;
         continue;
       }
+      if (inlineCodeTicks === 0 && line.startsWith("\\\\", index)) {
+        result += "\\\\";
+        index += 2;
+        continue;
+      }
       // Restore Turndown-escaped wiki brackets only in prose, never inside a
       // formula or code example. Double brackets can be valid LaTeX content.
       const escapedWiki = line.startsWith("\\[\\[", index);
@@ -179,9 +330,17 @@ function linkObsidianWikiLinks(markdown: string): string {
   }).join("\n");
 }
 
-export function chatGptHtmlToMarkdown(html: string): string {
+export function chatGptHtmlToMarkdown(html: string, linkTargets: readonly ChatGptLinkTarget[] = []): string {
   if (!html.trim()) return "";
-  return linkObsidianWikiLinks(turndown.turndown(preserveKatexSource(html))).trim();
+  const restored = restoreVerifiedReferences(html, linkTargets);
+  return linkObsidianWikiLinks(turndown.turndown(preserveLinkLabelLiterals(preserveKatexSource(restored)))).trim();
+}
+
+export interface ChatGptLinkTarget {
+  occurrence: number;
+  label: string;
+  href: string;
+  source: "anchor" | "verified-reference";
 }
 
 export interface ChatGptMarkdownSegment {
@@ -189,7 +348,7 @@ export interface ChatGptMarkdownSegment {
   tag?: string;
   html: string;
   text: string;
-  linkTargets?: string[];
+  linkTargets?: ChatGptLinkTarget[];
   group?: string;
   sourceStart?: number;
   sourceEnd?: number;
@@ -207,9 +366,24 @@ interface CommittedChatGptMarkdownSegment {
   key: string;
   tag?: string;
   text: string;
-  linkTargets?: string[];
+  linkTargets?: ChatGptLinkTarget[];
   sourceStart?: number;
   sourceEnd?: number;
+}
+
+function sameLinkTargets(left: readonly ChatGptLinkTarget[] = [], right: readonly ChatGptLinkTarget[] = []): boolean {
+  return left.length === right.length && left.every((target, index) => {
+    const other = right[index]!;
+    return target.occurrence === other.occurrence && target.label === other.label
+      && target.href === other.href && target.source === other.source;
+  });
+}
+
+function snapshotSegment(segment: ChatGptMarkdownSegment): ChatGptMarkdownSegment {
+  return {
+    ...segment,
+    ...(segment.linkTargets ? { linkTargets: segment.linkTargets.map(target => ({ ...target })) } : {}),
+  };
 }
 
 export class ChatGptMarkdownConsistencyError extends Error {
@@ -269,7 +443,7 @@ export class ChatGptMarkdownBuffer {
       return "";
     }
     this.consistencyError = undefined;
-    this.latest = reconciled.map(segment => ({ ...segment }));
+    this.latest = reconciled.map(snapshotSegment);
     // A compaction summary is delivered atomically. Until finish(), edits and reordering
     // revise an undelivered draft rather than contradicting text already sent to Codex.
     if (this.delivery === "complete") return "";
@@ -293,9 +467,11 @@ export class ChatGptMarkdownBuffer {
         && previous.text === segment.text
         && previous.group === segment.group
         && previous.sourceStart === segment.sourceStart
-        && previous.sourceEnd === segment.sourceEnd;
+        && previous.sourceEnd === segment.sourceEnd
+        && Boolean(previous.mutableReference) === Boolean(segment.mutableReference)
+        && sameLinkTargets(previous.linkTargets, segment.linkTargets);
       this.candidates.set(candidateId, {
-        ...segment,
+        ...snapshotSegment(segment),
         changedAt: unchanged ? previous.changedAt : now,
         ...(segment.streamable ? {
           streamableAt: unchanged && previous.streamableAt !== undefined
@@ -385,7 +561,7 @@ export class ChatGptMarkdownBuffer {
         matchedCommitted.add(committedIndex);
         // Link destinations are answer content even when textContent remains identical.
         // Cosmetic DOM/formatting hydration still does not invalidate a committed paragraph.
-        if (JSON.stringify(committed.linkTargets ?? []) !== JSON.stringify(segment.linkTargets ?? [])) {
+        if (!sameLinkTargets(committed.linkTargets, segment.linkTargets)) {
           return this.changedCommittedBlockError("link_target_changed", segment, committed, observedIndex, committedIndex);
         }
         if (committed.sourceStart !== undefined && segment.sourceStart !== undefined
@@ -509,7 +685,7 @@ export class ChatGptMarkdownBuffer {
       key: segment.key,
       ...(segment.tag ? { tag: segment.tag } : {}),
       text: segment.text,
-      ...(segment.linkTargets ? { linkTargets: [...segment.linkTargets] } : {}),
+      ...(segment.linkTargets ? { linkTargets: segment.linkTargets.map(target => ({ ...target })) } : {}),
       ...(segment.sourceStart !== undefined ? { sourceStart: segment.sourceStart } : {}),
       ...(segment.sourceEnd !== undefined ? { sourceEnd: segment.sourceEnd } : {}),
     };
@@ -541,7 +717,7 @@ export class ChatGptMarkdownBuffer {
   }
 
   private commit(segment: ChatGptMarkdownSegment): string {
-    const block = this.transform(chatGptHtmlToMarkdown(segment.html));
+    const block = this.transform(chatGptHtmlToMarkdown(segment.html, segment.linkTargets));
     if (!block) return "";
     const separator = this.markdown
       ? segment.group !== undefined && segment.group === this.lastGroup ? "\n" : "\n\n"

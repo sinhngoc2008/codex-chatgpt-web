@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ChatGptMarkdownBuffer, chatGptHtmlToMarkdown } from "../src/adapters/chatgpt-web/markdown";
+import { ChatGptMarkdownBuffer, chatGptHtmlToMarkdown, type ChatGptLinkTarget } from "../src/adapters/chatgpt-web/markdown";
 
 test("atomic summaries accept a revised draft while ordinary streamed answers still reject changes", () => {
   const first = { key: "a", tag: "p", html: "<p>Earlier summary.</p>", text: "Earlier summary.", streamable: true };
@@ -147,6 +147,193 @@ test("does not nest a generated file link inside an existing link", () => {
   expect(chatGptHtmlToMarkdown(
     '<p>Open <a href="https://example.com/source"><code>src/example.ts</code></a>.</p>',
   )).toBe("Open [`src/example.ts`](https://example.com/source).");
+});
+
+function reference(occurrence: number, label: string, href: string): ChatGptLinkTarget {
+  return { occurrence, label, href, source: "verified-reference" };
+}
+
+test("restores exact reference occurrences without linking identical plain prose", () => {
+  const html = '<p>report.pdf <span data-codex-link-occurrence="0">report.pdf</span> '
+    + '<span data-codex-link-occurrence="1">report.pdf</span></p>';
+  const targets = [reference(0, "report.pdf", "C:/work/a/report.pdf:12"),
+    reference(1, "report.pdf", "C:/work/b/report.pdf:9")];
+  const markdown = chatGptHtmlToMarkdown(html, targets);
+  expect(markdown).toBe("report.pdf [report.pdf](C:/work/a/report.pdf:12) [report.pdf](C:/work/b/report.pdf:9)");
+  expect(Bun.markdown.html(markdown)).toBe('<p>report.pdf <a href="C:/work/a/report.pdf:12">report.pdf</a> '
+    + '<a href="C:/work/b/report.pdf:9">report.pdf</a></p>\n');
+});
+
+test.each([
+  ["POSIX absolute path", "/work/src/report.ts:12:3"],
+  ["file URI", "file:///C:/work/report.pdf"],
+  ["HTTPS query and fragment", "https://example.com/report?q=a%20b#details"],
+])("restores a verified %s with its exact destination", (_kind, href) => {
+  const markdown = chatGptHtmlToMarkdown('<p><span data-codex-link-occurrence="0">source</span></p>',
+    [reference(0, "source", href)]);
+  expect(Bun.markdown.html(markdown)).toBe(`<p><a href="${href}">source</a></p>\n`);
+  if (href.startsWith("https:")) expect(markdown).toBe(`[source](${href})`);
+});
+
+test("escapes labels and preserves a Windows destination with spaces, parentheses, brackets and Unicode", () => {
+  const href = "C:/work/한글 (draft) [v2]/report.pdf:19";
+  const markdown = chatGptHtmlToMarkdown('<p><span data-codex-link-occurrence="0">report [draft] _v2</span></p>',
+    [reference(0, "report [draft] _v2", href)]);
+  expect(markdown).toContain(`](<${href}>)`);
+  expect(Bun.markdown.html(markdown)).toBe('<p><a href="C:/work/%ED%95%9C%EA%B8%80%20(draft)%20%5Bv2%5D/report.pdf:19">report [draft] _v2</a></p>\n');
+});
+
+test("preserves an existing marked anchor with inline code and restores the adjacent reference", () => {
+  const href = "https://example.com/report?q=a%20b#details";
+  const html = `<p><a data-codex-link-occurrence="0" href="${href}"><code>src/example.ts</code></a> `
+    + '<span data-codex-link-occurrence="1">report.pdf</span></p>';
+  const markdown = chatGptHtmlToMarkdown(html, [
+    { occurrence: 0, label: "src/example.ts", href, source: "anchor" },
+    reference(1, "report.pdf", "C:/work/report.pdf:9"),
+  ]);
+  expect(markdown).toBe("[`src/example.ts`](" + href + ") [report.pdf](C:/work/report.pdf:9)");
+  expect(Bun.markdown.html(markdown)).toBe(`<p><a href="${href}"><code>src/example.ts</code></a> `
+    + '<a href="C:/work/report.pdf:9">report.pdf</a></p>\n');
+});
+
+test("preserves wiki-shaped anchor labels and targets while still linking wiki prose", () => {
+  const html = '<p><a href="https://example.com/[[note]]">[[note]]</a> '
+    + '<span data-codex-link-occurrence="0">[[other]]</span> [[plain]]</p>';
+  const markdown = chatGptHtmlToMarkdown(html, [reference(0, "[[other]]", "https://example.com/[[other]]")]);
+  expect(Bun.markdown.html(markdown)).toBe('<p><a href="https://example.com/%5B%5Bnote%5D%5D">[[note]]</a> '
+    + '<a href="https://example.com/%5B%5Bother%5D%5D">[[other]]</a> <a href="plain.md">plain</a></p>\n');
+});
+
+test("preserves multiline anchor labels and literal trailing title backslashes", () => {
+  const html = '<p><a href="https://example.com/a" title="path\\">first<br>[[note]]</a> '
+    + '<span data-codex-link-occurrence="0">second<br>[[other]]</span></p>';
+  const markdown = chatGptHtmlToMarkdown(html, [reference(0, "second[[other]]", "https://example.com/b")]);
+  expect(Bun.markdown.html(markdown)).toBe('<p><a href="https://example.com/a" title="path\\">first<br />\n[[note]]</a> '
+    + '<a href="https://example.com/b">second<br />\n[[other]]</a></p>\n');
+});
+
+test("unresolved and rejected wiki-shaped references remain literal labels", () => {
+  const html = '<p><span data-codex-link-occurrence="0">[[note]]</span> '
+    + '<a data-codex-link-occurrence="1">[[other]]</a> [[prose]]</p>';
+  for (const targets of [[], [reference(0, "[[note]]", "javascript:alert(1)")]]) {
+    expect(Bun.markdown.html(chatGptHtmlToMarkdown(html, targets)))
+      .toBe('<p>[[note]] [[other]] <a href="prose.md">prose</a></p>\n');
+  }
+});
+
+test("preserves original and restored links immediately after literal exclamation marks", () => {
+  const anchor = '<a href="https://example.com/a">original</a>';
+  const marker = '<span data-codex-link-occurrence="0">restored</span>';
+  for (const html of [
+    `<p>!${anchor} !${marker}</p>`,
+    `<p><span>!</span>${anchor} <span>!</span>${marker}</p>`,
+    `<p><span><span>!</span></span><span>${anchor}</span> !<span>${marker}</span></p>`,
+  ]) {
+    const markdown = chatGptHtmlToMarkdown(html, [reference(0, "restored", "https://example.com/b")]);
+    expect(Bun.markdown.html(markdown)).toBe('<p>!<a href="https://example.com/a">original</a> '
+      + '!<a href="https://example.com/b">restored</a></p>\n');
+  }
+});
+
+test("keeps literal code and LaTeX unchanged when they contain anchors", () => {
+  const anchor = '<a href="https://example.com/a">[[note]] &amp;copy;</a>';
+  expect(chatGptHtmlToMarkdown(`<p><code>${anchor}</code></p><pre><code>${anchor}</code></pre>`))
+    .toBe('`[[note]] &copy;`\n\n```\n[[note]] &copy;\n```');
+  const math = katex('[[note]] &copy;').replace('[[note]] &amp;copy;</annotation>', `${anchor}</annotation>`);
+  expect(chatGptHtmlToMarkdown(math)).toBe('\\([[note]] &copy;\\)');
+});
+
+test("unresolved labels preserve line breaks and nested formatting", () => {
+  const html = '<p>before <span data-codex-link-occurrence="0">one<br><strong>[[two]]</strong></span> after</p>';
+  expect(Bun.markdown.html(chatGptHtmlToMarkdown(html)))
+    .toBe('<p>before one<br />\n<strong>[[two]]</strong> after</p>\n');
+});
+
+test("preserves links after literal backslashes and entity-shaped labels outside inline code", () => {
+  const html = '<p>\\<a href="https://example.com/[[note]]">[[note]]</a> '
+    + '<span data-codex-link-occurrence="0">&amp;copy;</span> '
+    + '<a href="https://example.com/code"><code>&amp;copy;</code></a> [[plain]]</p>';
+  const markdown = chatGptHtmlToMarkdown(html, [reference(0, "&copy;", "https://example.com/a")]);
+  expect(Bun.markdown.html(markdown)).toBe('<p>\\<a href="https://example.com/%5B%5Bnote%5D%5D">[[note]]</a> '
+    + '<a href="https://example.com/a">&amp;copy;</a> '
+    + '<a href="https://example.com/code"><code>&amp;copy;</code></a> <a href="plain.md">plain</a></p>\n');
+});
+
+test("preserves literal entity-shaped URL query values in genuine and restored links", () => {
+  const href = "https://example.com/a?x=&copy;&y=&#65;";
+  const html = '<p><a href="https://example.com/a?x=&amp;copy;&amp;y=&amp;#65;">original</a> '
+    + '<span data-codex-link-occurrence="0">restored</span></p>';
+  const markdown = chatGptHtmlToMarkdown(html, [reference(0, "restored", href)]);
+  expect(Bun.markdown.html(markdown)).toBe('<p><a href="https://example.com/a?x=&amp;copy;&amp;y=&amp;#65;">original</a> '
+    + '<a href="https://example.com/a?x=&amp;copy;&amp;y=&amp;#65;">restored</a></p>\n');
+});
+
+test("preserves a literal Windows backslash destination with parentheses", () => {
+  const href = String.raw`C:\work\(draft)\report.pdf:9`;
+  const markdown = chatGptHtmlToMarkdown('<span data-codex-link-occurrence="0">report.pdf</span>',
+    [reference(0, "report.pdf", href)]);
+  expect(Bun.markdown.html(markdown)).toBe('<p><a href="C:%5Cwork%5C(draft)%5Creport.pdf:9">report.pdf</a></p>\n');
+});
+
+test("rejects ambiguous, mismatched and unverified reference associations", () => {
+  const marker = '<span data-codex-link-occurrence="0">report.pdf</span>';
+  const target = reference(0, "report.pdf", "C:/work/report.pdf:9");
+  const cases: { html: string; targets: ChatGptLinkTarget[]; text: string }[] = [
+    { html: marker + " " + marker, targets: [target], text: "report.pdf report.pdf" },
+    { html: marker, targets: [target, reference(0, "report.pdf", "C:/other/report.pdf")], text: "report.pdf" },
+    { html: marker, targets: [target, target], text: "report.pdf" },
+    { html: marker, targets: [reference(0, "other.pdf", target.href)], text: "report.pdf" },
+    { html: "report.pdf", targets: [target], text: "report.pdf" },
+    { html: marker, targets: [], text: "report.pdf" },
+    { html: marker, targets: [{ ...target, source: "anchor" }], text: "report.pdf" },
+    { html: marker.replace('="0"', '="invalid"'), targets: [target], text: "report.pdf" },
+  ];
+  for (const { html, targets, text } of cases) {
+    expect(chatGptHtmlToMarkdown(`<p>${html}</p>`, targets)).toBe(text);
+  }
+  expect(chatGptHtmlToMarkdown(`<p>${marker}</p>`)).toBe("report.pdf");
+});
+
+test.each(["javascript:alert(1)", "data:text/html,example", "https://", "https://example.com/a\nb", "C:/work/bad<file>.pdf", ""])(
+  "does not restore unsafe or malformed destination %j", href => {
+    expect(chatGptHtmlToMarkdown('<p><span data-codex-link-occurrence="0">report.pdf</span></p>',
+      [reference(0, "report.pdf", href)])).toBe("report.pdf");
+  },
+);
+
+test.each(["javascript:alert(1)", "&#x6a;avascript:example", "JaVa&#x09;ScRiPt:alert(1)", "data:text/html,example", "vbscript:example"])(
+  "keeps the visible label of an active-content anchor %j without emitting its destination", href => {
+    const html = `<p>Before <a href="${href}"><strong>[[source]]</strong></a> after.</p>`;
+    expect(Bun.markdown.html(chatGptHtmlToMarkdown(html))).toBe('<p>Before <strong>[[source]]</strong> after.</p>\n');
+    expect(chatGptHtmlToMarkdown(html)).not.toContain("](");
+  },
+);
+
+test("preserves ordinary relative and mailto anchors", () => {
+  expect(chatGptHtmlToMarkdown('<p><a href="guide.md#setup">guide</a> <a href="mailto:help@example.com">email</a></p>'))
+    .toBe('[guide](guide.md#setup) [email](mailto:help@example.com)');
+  expect(Bun.markdown.html(chatGptHtmlToMarkdown('<a href="relative path/notes.md">notes</a>')))
+    .toBe('<p><a href="relative%20path/notes.md">notes</a></p>\n');
+});
+
+test("literal entity-shaped genuine anchor destinations cannot decode into a different scheme", () => {
+  const html = '<p><a href="&amp;#x6a;avascript:example">one</a> <a href="&amp;#106;avascript:example">two</a></p>';
+  expect(Bun.markdown.html(chatGptHtmlToMarkdown(html))).toBe(
+    '<p><a href="&amp;#x6a;avascript:example">one</a> <a href="&amp;#106;avascript:example">two</a></p>\n',
+  );
+});
+
+test("does not promote markers inside existing anchors, inline code, fenced code or math", () => {
+  const marker = '<span data-codex-link-occurrence="0">report.pdf</span>';
+  const target = reference(0, "report.pdf", "C:/work/report.pdf:9");
+  for (const html of [
+    `<p><a href="https://example.com/source">${marker}</a></p>`,
+    `<p><code>${marker}</code></p>`,
+    `<pre><code>${marker}</code></pre>`,
+    `<p>${katex("x_1").replace("VISUAL_COPY", marker)}</p>`,
+  ]) {
+    expect(chatGptHtmlToMarkdown(html, [target])).toBe(chatGptHtmlToMarkdown(html));
+  }
 });
 
 test("converts Obsidian aliases and headings but preserves code examples and embeds", () => {
