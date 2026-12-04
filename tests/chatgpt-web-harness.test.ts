@@ -1246,6 +1246,43 @@ describe("ChatGPT outer-native harness v4", () => {
     }
   });
 
+  test("Task 5 link-bearing completed turn replay delivers exact Markdown once", async () => {
+    const socketPath = brokerTestEndpoint(`cgw-link-replay-${process.pid}-${Date.now()}`);
+    const provider: CodexProviderConfig = {
+      adapter: "chatgpt-web", baseUrl: "browser://chatgpt-link-replay-test",
+      chatgptWeb: { brokerSocketPath: socketPath, localToolsEnabled: false, solAvailable: true, extraHighAvailable: true, proAvailable: true },
+    };
+    const chunks = ["Open [report](<C:/work/한", "글 (draft)/report.ts:19>) and [source](https://example.com/a?q=", "a%20b#details)."];
+    const expected = chunks.join("");
+    const worker = ChatGptBrowserWorker.forProvider(provider);
+    const originalRun = worker.run.bind(worker);
+    let browserStarts = 0;
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+      browserStarts += 1;
+      for (const chunk of chunks) turn.onTextDelta(chunk);
+      return expected;
+    };
+    try {
+      const request = rawWireRequest(environmentXml);
+      const original: AdapterEvent[] = [];
+      await createChatGptWebAdapter(provider).runTurn!(request, { headers: new Headers() }, event => original.push(event));
+      const replay: AdapterEvent[] = [];
+      await createChatGptWebAdapter(provider).runTurn!(request, { headers: new Headers() }, event => replay.push(event));
+      expect(browserStarts).toBe(1);
+      for (const events of [original, replay]) {
+        expect(events.filter((event): event is Extract<AdapterEvent, { type: "text_delta" }> => (
+          event.type === "text_delta" && event.phase === "final_answer"
+        )).map(event => event.text).join("")).toBe(expected);
+        expect(events.filter(event => event.type === "done")).toHaveLength(1);
+        expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
+      }
+      expect(replay).toEqual(original);
+    } finally {
+      (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+      await TurnBroker.forSocket(socketPath).close();
+    }
+  });
+
   test("an observer failure in the middle of a drained text batch loses no reconnect data", async () => {
     const provider: CodexProviderConfig = {
       adapter: "chatgpt-web",
