@@ -72,8 +72,13 @@ function detachedMarkdownRoot(html: string): HTMLElement {
   return root;
 }
 
+function safeDestinationSyntax(href: string): boolean {
+  return Boolean(href && href === href.trim() && !/[\u0000-\u001f\u007f<>]/.test(href)
+    && !/^(?:javascript|vbscript|data):/i.test(href.replace(/[\u0000-\u0020\u007f]/g, "")));
+}
+
 function safeReferenceDestination(href: string): boolean {
-  if (!href || href !== href.trim() || /[\u0000-\u001f\u007f<>]/.test(href)) return false;
+  if (!safeDestinationSyntax(href)) return false;
   if (/^[a-z]:[\\/]/i.test(href) || /^\/[^/]/.test(href)) return true;
   if (!/^(?:https?|file):\/\//i.test(href)) return false;
   try {
@@ -101,13 +106,11 @@ function protectWikiBrackets(value: string): string {
 // Turndown's default link rule leaves spaces unescaped and treats backslashes
 // as Markdown escapes. Angle destinations preserve these original targets.
 turndown.addRule("preserveComplexAnchorDestination", {
-  filter: node => {
-    const href = node.nodeName === "A" ? node.getAttribute("href") : null;
-    return Boolean(href && safeReferenceDestination(href));
-  },
+  filter: node => node.nodeName === "A" && Boolean(node.getAttribute("href")),
   replacement: (content, node) => {
     const anchor = node as HTMLElement;
     const rawHref = anchor.getAttribute("href")!;
+    if (!safeDestinationSyntax(rawHref)) return content;
     // Markdown decodes entity references in destinations. Escape their leading
     // ampersand so the renderer sees the original literal sequence.
     const href = protectWikiBrackets(escapeMarkdownEntities(rawHref.replaceAll("\\", "\\\\")));

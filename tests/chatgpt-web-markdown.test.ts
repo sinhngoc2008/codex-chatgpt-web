@@ -301,6 +301,28 @@ test.each(["javascript:alert(1)", "data:text/html,example", "https://", "https:/
   },
 );
 
+test.each(["javascript:alert(1)", "&#x6a;avascript:example", "JaVa&#x09;ScRiPt:alert(1)", "data:text/html,example", "vbscript:example"])(
+  "keeps the visible label of an active-content anchor %j without emitting its destination", href => {
+    const html = `<p>Before <a href="${href}"><strong>[[source]]</strong></a> after.</p>`;
+    expect(Bun.markdown.html(chatGptHtmlToMarkdown(html))).toBe('<p>Before <strong>[[source]]</strong> after.</p>\n');
+    expect(chatGptHtmlToMarkdown(html)).not.toContain("](");
+  },
+);
+
+test("preserves ordinary relative and mailto anchors", () => {
+  expect(chatGptHtmlToMarkdown('<p><a href="guide.md#setup">guide</a> <a href="mailto:help@example.com">email</a></p>'))
+    .toBe('[guide](guide.md#setup) [email](mailto:help@example.com)');
+  expect(Bun.markdown.html(chatGptHtmlToMarkdown('<a href="relative path/notes.md">notes</a>')))
+    .toBe('<p><a href="relative%20path/notes.md">notes</a></p>\n');
+});
+
+test("literal entity-shaped genuine anchor destinations cannot decode into a different scheme", () => {
+  const html = '<p><a href="&amp;#x6a;avascript:example">one</a> <a href="&amp;#106;avascript:example">two</a></p>';
+  expect(Bun.markdown.html(chatGptHtmlToMarkdown(html))).toBe(
+    '<p><a href="&amp;#x6a;avascript:example">one</a> <a href="&amp;#106;avascript:example">two</a></p>\n',
+  );
+});
+
 test("does not promote markers inside existing anchors, inline code, fenced code or math", () => {
   const marker = '<span data-codex-link-occurrence="0">report.pdf</span>';
   const target = reference(0, "report.pdf", "C:/work/report.pdf:9");
