@@ -375,9 +375,51 @@ export interface ChatGptMarkdownSegment {
   /** Renderer-scoped React code block index, stable across preview remounts. */
   mermaidPosition?: string;
   pendingMermaid?: boolean;
+  /** Alt labels of explicitly owned standalone Markdown image placeholders. */
+  imageLabels?: string[];
+  /** Original image Markdown verified against the assistant's Copy Response. */
+  recoveredImageMarkdown?: string;
 }
 
-/** Recover original fenced sources from the assistant's own Copy Response text.
+type CopyRecoveryBlock = { kind: "mermaid"; source: string } | { kind: "image"; label: string; markdown: string };
+
+function decodeMarkdownLiteral(value: string): string {
+  const unescaped = value.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~])/g, "$1");
+  // Decode Markdown entities without interpreting markup or creating active elements.
+  const root = detachedMarkdownRoot(`<textarea>${unescaped.replaceAll("<", "&lt;")}</textarea>`);
+  return root.firstElementChild!.textContent ?? "";
+}
+
+function standaloneMarkdownImage(line: string): Extract<CopyRecoveryBlock, { kind: "image" }> | undefined {
+  const match = line.match(/^ {0,3}!\[((?:\\.|[^\]\\])*)\]\((.*)\)[ \t]*$/);
+  if (!match) return undefined;
+  const contents = match[2]!.trim();
+  let end = 0;
+  let destination: string;
+  if (contents.startsWith("<")) {
+    end = contents.indexOf(">", 1) + 1;
+    if (end === 0) return undefined;
+    destination = contents.slice(1, end - 1);
+  } else {
+    let depth = 0;
+    for (; end < contents.length; end++) {
+      const character = contents[end]!;
+      if (character === "\\" && /[!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~]/.test(contents[end + 1] ?? "")) { end++; continue; }
+      if (/\s/.test(character)) break;
+      if (character === "(") depth++;
+      if (character === ")" && --depth < 0) return undefined;
+    }
+    if (depth !== 0) return undefined;
+    destination = contents.slice(0, end);
+  }
+  // Optional Markdown titles are permitted, but no trailing prose or second image.
+  const remainder = contents.slice(end);
+  if (remainder && !/^\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\))$/.test(remainder)) return undefined;
+  if (!safeReferenceDestination(decodeMarkdownLiteral(destination))) return undefined;
+  return { kind: "image", label: decodeMarkdownLiteral(match[1]!), markdown: line.trim() };
+}
+
+/** Recover original media sources from the assistant's own Copy Response text.
  * Match positions against the ordinary projected Markdown before accepting any
  * copied source. Existing prose, links, and other code blocks remain authoritative.
  */
@@ -388,11 +430,12 @@ export function recoverChatGptMermaidFromCopy(
     // The Copy Response serializer and DOM table converter use different padding
     // and dash counts for GFM delimiter rows. Keep column count and alignment.
     .replace(/^ {0,3}\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*$/gm, row => row.replace(/[ \t]/g, "").replace(/-+/g, "---"))
+    .replace(/^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/gm, "---")
     .replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~])/g, "$1")
     .replace(/\s+/g, " ").trim();
   // Use the same fence parser for copied Markdown and projected DOM blocks.
   // Copy recovery requires complete fences; projected prose may contain literal delimiters.
-  const normalize = (value: string, copied?: Map<number, string[]>): string | undefined => {
+  const normalize = (value: string, copied?: Map<number, CopyRecoveryBlock[]>): string | undefined => {
     const lines = value.replace(/\r\n?/g, "\n").split("\n");
     let text = "";
     let prose: string[] = [];
@@ -403,9 +446,23 @@ export function recoverChatGptMermaidFromCopy(
       append(normalizeProse(prose.join("\n")));
       prose = [];
     };
+    const addRecovery = (block: CopyRecoveryBlock): void => {
+      const group = copied!.get(text.length) ?? [];
+      group.push(block);
+      copied!.set(text.length, group);
+    };
     for (let index = 0; index < lines.length; index++) {
       const opening = lines[index]!.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-      if (!opening) { prose.push(lines[index]!); continue; }
+      if (!opening) {
+        const image = copied && standaloneMarkdownImage(lines[index]!);
+        if (image) {
+          flushProse();
+          addRecovery(image);
+        } else {
+          prose.push(lines[index]!);
+        }
+        continue;
+      }
       const fence = opening[1]!;
       const closing = new RegExp(`^ {0,3}${fence[0]}{${fence.length},}[ \\t]*$`);
       let end = index + 1;
@@ -421,9 +478,7 @@ export function recoverChatGptMermaidFromCopy(
       if (copied && /^mermaid(?:\s|$)/i.test(language)) {
         const source = body.join("\n");
         if (!source.trim()) return undefined;
-        const group = copied.get(text.length) ?? [];
-        group.push(source);
-        copied.set(text.length, group);
+        addRecovery({ kind: "mermaid", source });
       } else {
         // Fence delimiters may differ, but code whitespace and escapes are literal.
         append(`\u0000${JSON.stringify([language, body])}\u0000`);
@@ -433,25 +488,31 @@ export function recoverChatGptMermaidFromCopy(
     flushProse();
     return text;
   };
-  const copied = new Map<number, string[]>();
+  const copied = new Map<number, CopyRecoveryBlock[]>();
   const prose = normalize(copiedMarkdown, copied);
   if (prose === undefined || !copied.size) return undefined;
 
   const ordinary: ChatGptMarkdownSegment[] = [];
   const boundaries = new Map<number, number>([[0, 0]]);
-  const observed = new Map<number, Array<{ segment: ChatGptMarkdownSegment; source?: string }>>();
+  type Observed = { segment: ChatGptMarkdownSegment; kind: "mermaid"; source?: string }
+    | { segment: ChatGptMarkdownSegment; kind: "image"; label: string };
+  const observed = new Map<number, Observed[]>();
   let projected = "";
   for (const segment of segments) {
-    if (segment.mermaidCount) {
+    if (segment.mermaidCount || segment.imageLabels?.length) {
       const root = detachedMarkdownRoot(segment.html);
-      const occurrences = root.querySelectorAll('[data-codex-mermaid-occurrence]');
-      // Copy recovery needs a proven block boundary. Nested/list diagrams remain
-      // recoverable through the DOM or Fiber, but cannot be moved out of their list.
+      const occurrences = root.querySelectorAll('[data-codex-mermaid-occurrence], [data-codex-image-label]');
+      // Copy recovery needs a proven standalone block boundary.
       if (occurrences.length !== 1 || occurrences[0] !== root.firstElementChild || root.children.length !== 1) return undefined;
       const occurrence = occurrences[0]!;
-      const code = occurrence.querySelector("code.language-mermaid");
       const group = observed.get(projected.length) ?? [];
-      group.push({ segment, source: segment.pendingMermaid ? undefined : code?.textContent ?? undefined });
+      if (segment.imageLabels?.length) {
+        if (segment.imageLabels.length !== 1 || segment.mermaidCount || occurrence.getAttribute("data-codex-image-label") !== segment.imageLabels[0]) return undefined;
+        group.push({ segment, kind: "image", label: segment.imageLabels[0]! });
+      } else {
+        const code = occurrence.querySelector("code.language-mermaid");
+        group.push({ segment, kind: "mermaid", source: segment.pendingMermaid ? undefined : code?.textContent ?? undefined });
+      }
       observed.set(projected.length, group);
       continue;
     }
@@ -462,22 +523,31 @@ export function recoverChatGptMermaidFromCopy(
     boundaries.set(projected.length, ordinary.length);
   }
   if (projected !== prose || [...copied.keys()].some(offset => !boundaries.has(offset))) return undefined;
+  const matches = (occurrence: Observed, block: CopyRecoveryBlock): boolean => {
+    if (occurrence.kind === "image") return block.kind === "image" && occurrence.label === block.label;
+    return block.kind === "mermaid" && (occurrence.source === undefined
+      || occurrence.source.replace(/\r\n?/g, "\n").replace(/\n$/, "") === block.source.replace(/\n$/, ""));
+  };
+  for (const [offset, sources] of copied) {
+    const occurrences = observed.get(offset) ?? [];
+    // Every copied image must have its own observed placeholder at this gap.
+    // Mermaid may have duplicate or disappearing preview shells, as before.
+    const images = sources.filter(block => block.kind === "image");
+    const observedImages = occurrences.filter(occurrence => occurrence.kind === "image");
+    if (images.length !== observedImages.length || observedImages.some((image, index) => !matches(image, images[index]!))) return undefined;
+  }
   for (const [offset, occurrences] of observed) {
     const sources = copied.get(offset);
     if (!sources) return undefined;
-    // Every recovered source must map to a distinct copied fence in order.
-    // Empty duplicate preview shells at the same proven gap may be reconciled
-    // against the original fence count, but never deduplicate equal source text.
-    const normalizedSources = sources.map(source => source.replace(/\n$/, ""));
     let next = 0;
     for (const [index, occurrence] of occurrences.entries()) {
-      if (occurrence.source === undefined) continue;
-      const source = occurrence.source.replace(/\r\n?/g, "\n").replace(/\n$/, "");
       if (sources.length === occurrences.length) {
-        if (normalizedSources[index] !== source) return undefined;
+        if (!matches(occurrence, sources[index]!)) return undefined;
       } else {
-        while (next < normalizedSources.length && normalizedSources[next] !== source) next++;
-        if (next === normalizedSources.length) return undefined;
+        // Pending duplicate Mermaid shells have no source to disambiguate them.
+        if (occurrence.kind === "mermaid" && occurrence.source === undefined) continue;
+        while (next < sources.length && !matches(occurrence, sources[next]!)) next++;
+        if (next === sources.length) return undefined;
         next++;
       }
     }
@@ -486,16 +556,23 @@ export function recoverChatGptMermaidFromCopy(
   for (const [offset, index] of boundaries) {
     const sources = copied.get(offset) ?? [];
     const occurrences = observed.get(offset) ?? [];
-    sources.forEach((source, ordinal) => {
+    const observedImages = occurrences.filter(occurrence => occurrence.kind === "image");
+    let imageIndex = 0;
+    sources.forEach((block, ordinal) => {
+      if (block.kind === "image") {
+        const original = observedImages[imageIndex++]!.segment;
+        recovered.push({ ...original, streamable: false, recoveredImageMarkdown: block.markdown });
+        return;
+      }
       const root = detachedMarkdownRoot('<div data-codex-mermaid-occurrence="copy-response"><pre><code class="language-mermaid"></code></pre></div>');
-      root.querySelector("code")!.textContent = source;
+      root.querySelector("code")!.textContent = block.source;
       const original = sources.length === occurrences.length ? occurrences[ordinal]?.segment : undefined;
       recovered.push({
         ...original,
         key: original?.key ?? `copy-mermaid:${offset}:${ordinal}`,
         tag: original?.tag ?? "div",
         html: root.innerHTML,
-        text: source.trim(),
+        text: block.source.trim(),
         streamable: false,
         mermaidCount: 1,
         pendingMermaid: false,
@@ -523,6 +600,7 @@ function snapshotSegment(segment: ChatGptMarkdownSegment): ChatGptMarkdownSegmen
   return {
     ...segment,
     ...(segment.linkTargets ? { linkTargets: segment.linkTargets.map(target => ({ ...target })) } : {}),
+    ...(segment.imageLabels ? { imageLabels: [...segment.imageLabels] } : {}),
   };
 }
 
@@ -569,6 +647,8 @@ export class ChatGptMarkdownBuffer {
   private latestMermaidCount = 0;
   private readonly observedMermaidPositions: Array<{ key: string; sourceStart?: number; mermaidPosition?: string }> = [];
   private missingMermaidPosition = false;
+  private readonly observedImageCounts = new Map<string, number>();
+  private latestImageCounts = new Map<string, number>();
 
   constructor(
     private readonly transform: (markdown: string) => string = markdown => markdown,
@@ -588,6 +668,15 @@ export class ChatGptMarkdownBuffer {
     }
     this.consistencyError = undefined;
     this.latest = reconciled.map(snapshotSegment);
+    this.latestImageCounts = new Map();
+    for (const segment of this.latest) {
+      for (const label of segment.imageLabels ?? []) {
+        this.latestImageCounts.set(label, (this.latestImageCounts.get(label) ?? 0) + 1);
+      }
+    }
+    for (const [label, count] of this.latestImageCounts) {
+      this.observedImageCounts.set(label, Math.max(this.observedImageCounts.get(label) ?? 0, count));
+    }
     this.latestMermaidCount = 0;
     if (verifiedMermaidCopy) this.observedMermaidPositions.length = 0;
     const matchedPositions = new Set<number>();
@@ -617,7 +706,7 @@ export class ChatGptMarkdownBuffer {
     // revise an undelivered draft rather than contradicting text already sent to Codex.
     if (this.delivery === "complete") return "";
 
-    const referenceIndex = reconciled.findIndex(segment => segment.mutableReference || segment.mermaidCount);
+    const referenceIndex = reconciled.findIndex(segment => segment.mutableReference || segment.mermaidCount || segment.imageLabels?.length);
     if (referenceIndex >= 0) {
       const prefix = new Set(reconciled.slice(0, referenceIndex).map(segment => this.candidateId(segment)));
       this.referencePrefix = this.referencePrefix
@@ -640,6 +729,8 @@ export class ChatGptMarkdownBuffer {
         && Boolean(previous.mutableReference) === Boolean(segment.mutableReference)
         && previous.mermaidCount === segment.mermaidCount
         && previous.pendingMermaid === segment.pendingMermaid
+        && JSON.stringify(previous.imageLabels) === JSON.stringify(segment.imageLabels)
+        && previous.recoveredImageMarkdown === segment.recoveredImageMarkdown
         && sameLinkTargets(previous.linkTargets, segment.linkTargets);
       this.candidates.set(candidateId, {
         ...snapshotSegment(segment),
@@ -680,6 +771,9 @@ export class ChatGptMarkdownBuffer {
     if (this.needsMermaidRecovery) {
       throw new ChatGptMarkdownConsistencyError("ChatGPT completed without recovering every Mermaid diagram source and position");
     }
+    if (this.needsImageRecovery) {
+      throw new ChatGptMarkdownConsistencyError("ChatGPT completed without recovering every Markdown image destination and position");
+    }
     let delta = "";
     for (const segment of this.latest) {
       delta += this.commit(segment);
@@ -696,13 +790,22 @@ export class ChatGptMarkdownBuffer {
       || this.latest.some(segment => segment.pendingMermaid);
   }
 
+  get needsImageRecovery(): boolean {
+    return [...this.observedImageCounts].some(([label, count]) => (this.latestImageCounts.get(label) ?? 0) < count)
+      || this.latest.some(segment => segment.imageLabels?.length && !segment.recoveredImageMarkdown);
+  }
+
   recoverMermaidFromCopy(copiedMarkdown: string, now = Date.now()): string | undefined {
+    return this.recoverMarkdownFromCopy(copiedMarkdown, now);
+  }
+
+  recoverMarkdownFromCopy(copiedMarkdown: string, now = Date.now()): string | undefined {
     if (this.consistencyError) return undefined;
     // Include already delivered blocks even if the browser virtualized their DOM.
     const recovered = recoverChatGptMermaidFromCopy([...this.committed, ...this.latest], copiedMarkdown);
     if (!recovered) return undefined;
     const delta = this.observe(recovered, now, true);
-    return this.consistencyError || this.needsMermaidRecovery ? undefined : delta;
+    return this.consistencyError || this.needsMermaidRecovery || this.needsImageRecovery ? undefined : delta;
   }
 
   currentSnapshotIsConsistent(): boolean {
@@ -895,7 +998,7 @@ export class ChatGptMarkdownBuffer {
   }
 
   private commit(segment: ChatGptMarkdownSegment): string {
-    const block = this.transform(chatGptHtmlToMarkdown(segment.html, segment.linkTargets));
+    const block = this.transform(segment.recoveredImageMarkdown ?? chatGptHtmlToMarkdown(segment.html, segment.linkTargets));
     if (!block) return "";
     const separator = this.markdown
       ? segment.group !== undefined && segment.group === this.lastGroup ? "\n" : "\n\n"

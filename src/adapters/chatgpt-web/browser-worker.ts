@@ -187,6 +187,7 @@ const CHATGPT_DOM_REVISION_ATTRIBUTES = [
   "data-user-message-bubble",
   "data-markdown-text-style",
   "data-markdown-text-tone",
+  "data-wide-markdown-block-kind",
   "disabled",
   "hidden",
   "href",
@@ -4222,6 +4223,20 @@ export class ChatGptBrowserWorker {
           pre.appendChild(code);
           if (pre !== copy) copy.appendChild(pre);
         });
+        // The local Markdown image renderer may expose only a disabled photo button.
+        // Record its owned alt label before removing UI, and recover the URL from Copy Response.
+        const imageBlock = 'p[data-wide-markdown-block-kind="image"]';
+        for (const candidate of [content, ...Array.from(content.querySelectorAll<HTMLElement>("[data-codex-image-label]"))]) {
+          candidate.removeAttribute("data-codex-image-label");
+        }
+        for (const block of [ ...(content.matches(imageBlock) ? [content] : []),
+          ...Array.from(content.querySelectorAll<HTMLElement>(imageBlock)) ]) {
+          if (block.closest(`${literalCodeSelector}, .katex, ${hiddenReferenceSelector}`)) continue;
+          const button = block.firstElementChild;
+          if (block.children.length !== 1 || !button?.matches("button[disabled][aria-label]") || block.textContent?.trim()) continue;
+          const label = button.getAttribute("aria-label");
+          if (label !== null) block.setAttribute("data-codex-image-label", label);
+        }
         const projectedReferences = new WeakSet<HTMLElement>();
         const markReference = (reference: HTMLElement): void => {
           projectedReferences.add(reference);
@@ -4364,6 +4379,7 @@ export class ChatGptBrowserWorker {
         mermaidCount?: number;
         mermaidPosition?: string;
         pendingMermaid?: boolean;
+        imageLabels?: string[];
         group?: string;
         sourceStart?: number;
         sourceEnd?: number;
@@ -4495,6 +4511,9 @@ export class ChatGptBrowserWorker {
       // children are flattened. Carry its boundary onto the first existing
       // segment, without changing the source node, tag or range of that segment.
       const projectSegment = (element: HTMLElement, rootReference?: HTMLElement) => {
+        const images = Array.from(element.querySelectorAll('[data-codex-image-label]'));
+        if (element.hasAttribute("data-codex-image-label")) images.unshift(element);
+        const image = images.length ? { imageLabels: images.map(candidate => candidate.getAttribute("data-codex-image-label")!) } : {};
         const diagrams = Array.from(element.querySelectorAll('[data-codex-mermaid-occurrence]'));
         if (element.hasAttribute("data-codex-mermaid-occurrence")) diagrams.unshift(element);
         const mermaid = diagrams.length ? {
@@ -4507,10 +4526,10 @@ export class ChatGptBrowserWorker {
           shell.append(cloneSegmentNode(element));
           unresolvedReferences.add(shell);
           const links = linkState(shell);
-          return { html: shell.outerHTML, ...links, ...mermaid };
+          return { html: shell.outerHTML, ...links, ...mermaid, ...image };
         }
         const links = linkState(element);
-        return { html: element.outerHTML, ...links, ...mermaid, mutableReference: links.mutableReference || rootReference !== undefined };
+        return { html: element.outerHTML, ...links, ...mermaid, ...image, mutableReference: links.mutableReference || rootReference !== undefined };
       };
       const appendBlockSegment = (child: HTMLElement, rootReference?: HTMLElement) => {
         const tag = child.tagName.toLowerCase();
@@ -4578,7 +4597,7 @@ export class ChatGptBrowserWorker {
         throw error;
       }
       answerContentRoots.forEach((markdownRoot) => {
-        if (markdownRoot.hasAttribute("data-codex-mermaid-occurrence")) {
+        if (markdownRoot.hasAttribute("data-codex-mermaid-occurrence") || markdownRoot.hasAttribute("data-codex-image-label")) {
           appendBlockSegment(markdownRoot);
           return;
         }
@@ -4586,7 +4605,7 @@ export class ChatGptBrowserWorker {
         const hasBlockChildren = children.some(child => blockMarkdownTags.has(child.tagName.toLowerCase()));
         if (!hasBlockChildren) {
           const projection = projectSegment(markdownRoot);
-          if (markdownRoot.innerHTML.trim() || projection.mutableReference || projection.mermaidCount) flattenedMarkdownSegments.push({
+          if (markdownRoot.innerHTML.trim() || projection.mutableReference || projection.mermaidCount || projection.imageLabels?.length) flattenedMarkdownSegments.push({
             nodeKey: nodeKey(markdownRoot),
             tag: "root",
             text: markdownText(markdownRoot),
@@ -4611,7 +4630,7 @@ export class ChatGptBrowserWorker {
           nodes.forEach(node => shell.append(cloneSegmentNode(node)));
           const text = markdownText(shell);
           const projection = projectSegment(shell, rootReference());
-          if (text || projection.mutableReference || projection.mermaidCount) {
+          if (text || projection.mutableReference || projection.mermaidCount || projection.imageLabels?.length) {
             const rangedElements = nodes.flatMap(node => node instanceof Element
               ? [node, ...node.querySelectorAll<HTMLElement>("[data-start][data-end]")]
               : []);
@@ -4654,6 +4673,7 @@ export class ChatGptBrowserWorker {
         streamable: index < segments.length - 1 && !segment.pendingLinks,
         ...(segment.mutableReference ? { mutableReference: true } : {}),
         ...(segment.mermaidCount ? { mermaidCount: segment.mermaidCount, mermaidPosition: segment.mermaidPosition, pendingMermaid: segment.pendingMermaid } : {}),
+        ...(segment.imageLabels?.length ? { imageLabels: segment.imageLabels } : {}),
         linkTargets: segment.linkTargets,
       }));
       const rendered = renderedRoots.at(-1);
@@ -5850,17 +5870,17 @@ export class ChatGptBrowserWorker {
             if (snapshot.visibleText === "api_tool unavailable") {
               throw new Error("ChatGPT selected mode rejected the Codex Native MCP tool (api_tool unavailable)");
             }
-            if (markdownBuffer.needsMermaidRecovery) {
+            if (markdownBuffer.needsMermaidRecovery || markdownBuffer.needsImageRecovery) {
               const copied = await withBrowserTurnAbort(this.copyResponseMarkdown(responseTurn.locator), turn.abortSignal);
               const afterCopy = await this.responseDomSnapshot(responseTurn.locator, responseDomCache);
               if (!afterCopy.responsePresent || !afterCopy.completionActionVisible || afterCopy.fullHtml !== snapshot.fullHtml) {
                 completionFenceRevision = undefined;
                 continue;
               }
-              const delta = copied ? markdownBuffer.recoverMermaidFromCopy(copied) : undefined;
+              const delta = copied ? markdownBuffer.recoverMarkdownFromCopy(copied) : undefined;
               if (delta === undefined) {
                 throwMarkdownConsistencyError(new ChatGptMarkdownConsistencyError(
-                  "ChatGPT completed without recovering every Mermaid diagram source and position",
+                  "ChatGPT completed without recovering every Markdown image destination or Mermaid diagram source and position",
                 ));
               }
               if (delta) emitMarkdownDelta(delta);

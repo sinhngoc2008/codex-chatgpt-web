@@ -1359,3 +1359,33 @@ test("repeated text cannot rebind a known node to another committed source range
   expect(buffer.observe(shifted!.markdownSegments, 1)).toBe("");
   expect(() => buffer.finish()).toThrow(ChatGptMarkdownConsistencyError);
 });
+
+test("standalone Markdown image placeholders hold the stream and restore original copy destinations after remount", async () => {
+  const labels = ["Square", "Circle", "Triangle", "Hexagon", "Octagon"];
+  const placeholder = (label: string) => `<p data-wide-markdown-block="true" data-wide-markdown-block-kind="image"><button disabled aria-label="${label}"><svg><use href="/icon.svg#image"></use></svg></button></p>`;
+  const body = labels.map((label, index) => `<h2>${index + 1}. ${label}</h2>${placeholder(label)}<p><a href="/tmp/${label}.svg">SVG file</a></p>`).join("");
+  const [before, after] = await snapshots(`<section id="turn"><div class="markdown" id="answer">${body}<hr><p>End.</p></div></section>`, [doc => {
+    const root = doc.getElementById("answer")!;
+    root.innerHTML = root.innerHTML;
+  }]);
+  const buffer = new ChatGptMarkdownBuffer(undefined, 0);
+  expect(before!.markdownSegments.filter(segment => segment.imageLabels?.length)).toHaveLength(5);
+  const first = buffer.observe(before!.markdownSegments, 0);
+  expect(first).toBe("## 1\\. Square");
+  const second = buffer.observe(after!.markdownSegments, 1);
+  expect(second).toBe("");
+  expect(buffer.needsImageRecovery).toBeTrue();
+  expect(() => buffer.finish()).toThrow(/image/i);
+  const copied = labels.map((label, index) => `## ${index + 1}. ${label}\n\n![${label}](/tmp/${label}.svg)\n\n[SVG file](/tmp/${label}.svg)`).join("\n\n") + "\n\n---\n\nEnd.";
+  expect(buffer.recoverMarkdownFromCopy(copied.replace("![Square](/tmp/Square.svg)", "![Wrong](/tmp/Square.svg)"))).toBeUndefined();
+  expect(buffer.recoverMarkdownFromCopy(copied.replace("![Square](/tmp/Square.svg)", "![Square](javascript:alert(1))"))).toBeUndefined();
+  expect(buffer.recoverMarkdownFromCopy(copied.replace("[SVG file](/tmp/Square.svg)", "[SVG file](/tmp/other.svg)"))).toBeUndefined();
+  const recoveredDelta = buffer.recoverMarkdownFromCopy(copied);
+  expect(recoveredDelta).toBeDefined();
+  const final = buffer.finish();
+  expect(final.markdown.match(/^!\[.*\]\/?.*$/gm)).toHaveLength(5);
+  for (const label of labels) expect(final.markdown).toContain(`![${label}](/tmp/${label}.svg)`);
+  expect(final.markdown).not.toContain("icon.svg");
+  expect(first + second + recoveredDelta + final.delta).toBe(final.markdown);
+  expect(final.markdown.endsWith("End.")).toBeTrue();
+});
