@@ -355,20 +355,145 @@ export interface ChatGptMarkdownSegment {
   streamable: boolean;
   /** File-reference controls can replace their label, spinner and download link until completion. */
   mutableReference?: boolean;
+  /** One entry per diagram container, including previews whose source has not hydrated. */
+  mermaidCount?: number;
+  /** Renderer-scoped React code block index, stable across preview remounts. */
+  mermaidPosition?: string;
+  pendingMermaid?: boolean;
+}
+
+/** Recover original fenced sources from the assistant's own Copy Response text.
+ * Match positions against the ordinary projected Markdown before accepting any
+ * copied source. Existing prose, links, and other code blocks remain authoritative.
+ */
+export function recoverChatGptMermaidFromCopy(
+  segments: ChatGptMarkdownSegment[], copiedMarkdown: string,
+): ChatGptMarkdownSegment[] | undefined {
+  const normalizeProse = (value: string): string => value
+    // The Copy Response serializer and DOM table converter use different padding
+    // and dash counts for GFM delimiter rows. Keep column count and alignment.
+    .replace(/^ {0,3}\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*$/gm, row => row.replace(/[ \t]/g, "").replace(/-+/g, "---"))
+    .replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~])/g, "$1")
+    .replace(/\s+/g, " ").trim();
+  // Use the same fence parser for copied Markdown and projected DOM blocks.
+  // Copy recovery requires complete fences; projected prose may contain literal delimiters.
+  const normalize = (value: string, copied?: Map<number, string[]>): string | undefined => {
+    const lines = value.replace(/\r\n?/g, "\n").split("\n");
+    let text = "";
+    let prose: string[] = [];
+    const append = (part: string): void => {
+      if (part) text += text ? ` ${part}` : part;
+    };
+    const flushProse = (): void => {
+      append(normalizeProse(prose.join("\n")));
+      prose = [];
+    };
+    for (let index = 0; index < lines.length; index++) {
+      const opening = lines[index]!.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      if (!opening) { prose.push(lines[index]!); continue; }
+      const fence = opening[1]!;
+      const closing = new RegExp(`^ {0,3}${fence[0]}{${fence.length},}[ \\t]*$`);
+      let end = index + 1;
+      while (end < lines.length && !closing.test(lines[end]!)) end++;
+      if (end === lines.length) {
+        if (copied) return undefined;
+        prose.push(lines[index]!);
+        continue;
+      }
+      flushProse();
+      const language = opening[2]!.trim();
+      const body = lines.slice(index + 1, end);
+      if (copied && /^mermaid(?:\s|$)/i.test(language)) {
+        const source = body.join("\n");
+        if (!source.trim()) return undefined;
+        const group = copied.get(text.length) ?? [];
+        group.push(source);
+        copied.set(text.length, group);
+      } else {
+        // Fence delimiters may differ, but code whitespace and escapes are literal.
+        append(`\u0000${JSON.stringify([language, body])}\u0000`);
+      }
+      index = end;
+    }
+    flushProse();
+    return text;
+  };
+  const copied = new Map<number, string[]>();
+  const prose = normalize(copiedMarkdown, copied);
+  if (prose === undefined || !copied.size) return undefined;
+
+  const ordinary: ChatGptMarkdownSegment[] = [];
+  const boundaries = new Map<number, number>([[0, 0]]);
+  const observed = new Map<number, Array<{ segment: ChatGptMarkdownSegment; source?: string }>>();
+  let projected = "";
+  for (const segment of segments) {
+    if (segment.mermaidCount) {
+      const root = detachedMarkdownRoot(segment.html);
+      const occurrences = root.querySelectorAll('[data-codex-mermaid-occurrence]');
+      // Copy recovery needs a proven block boundary. Nested/list diagrams remain
+      // recoverable through the DOM or Fiber, but cannot be moved out of their list.
+      if (occurrences.length !== 1 || occurrences[0] !== root.firstElementChild || root.children.length !== 1) return undefined;
+      const occurrence = occurrences[0]!;
+      const code = occurrence.querySelector("code.language-mermaid");
+      const group = observed.get(projected.length) ?? [];
+      group.push({ segment, source: segment.pendingMermaid ? undefined : code?.textContent ?? undefined });
+      observed.set(projected.length, group);
+      continue;
+    }
+    const value = normalize(chatGptHtmlToMarkdown(segment.html, segment.linkTargets));
+    if (!value) return undefined;
+    ordinary.push(segment);
+    projected += projected ? ` ${value}` : value;
+    boundaries.set(projected.length, ordinary.length);
+  }
+  if (projected !== prose || [...copied.keys()].some(offset => !boundaries.has(offset))) return undefined;
+  for (const [offset, occurrences] of observed) {
+    const sources = copied.get(offset);
+    if (!sources) return undefined;
+    // Every recovered source must map to a distinct copied fence in order.
+    // Empty duplicate preview shells at the same proven gap may be reconciled
+    // against the original fence count, but never deduplicate equal source text.
+    const normalizedSources = sources.map(source => source.replace(/\n$/, ""));
+    let next = 0;
+    for (const [index, occurrence] of occurrences.entries()) {
+      if (occurrence.source === undefined) continue;
+      const source = occurrence.source.replace(/\r\n?/g, "\n").replace(/\n$/, "");
+      if (sources.length === occurrences.length) {
+        if (normalizedSources[index] !== source) return undefined;
+      } else {
+        while (next < normalizedSources.length && normalizedSources[next] !== source) next++;
+        if (next === normalizedSources.length) return undefined;
+        next++;
+      }
+    }
+  }
+  const recovered: ChatGptMarkdownSegment[] = [];
+  for (const [offset, index] of boundaries) {
+    const sources = copied.get(offset) ?? [];
+    const occurrences = observed.get(offset) ?? [];
+    sources.forEach((source, ordinal) => {
+      const root = detachedMarkdownRoot('<div data-codex-mermaid-occurrence="copy-response"><pre><code class="language-mermaid"></code></pre></div>');
+      root.querySelector("code")!.textContent = source;
+      const original = sources.length === occurrences.length ? occurrences[ordinal]?.segment : undefined;
+      recovered.push({
+        ...original,
+        key: original?.key ?? `copy-mermaid:${offset}:${ordinal}`,
+        tag: original?.tag ?? "div",
+        html: root.innerHTML,
+        text: source.trim(),
+        streamable: false,
+        mermaidCount: 1,
+        pendingMermaid: false,
+      });
+    });
+    if (index < ordinary.length) recovered.push(ordinary[index]!);
+  }
+  return recovered;
 }
 
 interface ChatGptMarkdownCandidate extends ChatGptMarkdownSegment {
   changedAt: number;
   streamableAt?: number;
-}
-
-interface CommittedChatGptMarkdownSegment {
-  key: string;
-  tag?: string;
-  text: string;
-  linkTargets?: ChatGptLinkTarget[];
-  sourceStart?: number;
-  sourceEnd?: number;
 }
 
 function sameLinkTargets(left: readonly ChatGptLinkTarget[] = [], right: readonly ChatGptLinkTarget[] = []): boolean {
@@ -419,12 +544,16 @@ export class ChatGptMarkdownConsistencyError extends Error {
  */
 export class ChatGptMarkdownBuffer {
   private readonly candidates = new Map<string, ChatGptMarkdownCandidate>();
-  private readonly committed: CommittedChatGptMarkdownSegment[] = [];
+  private readonly committed: ChatGptMarkdownSegment[] = [];
   private latest: ChatGptMarkdownSegment[] = [];
   private markdown = "";
   private lastGroup: string | undefined;
   private consistencyError: ChatGptMarkdownConsistencyError | undefined;
   private referencePrefix: Set<string> | undefined;
+  private observedMermaidCount = 0;
+  private latestMermaidCount = 0;
+  private readonly observedMermaidPositions: Array<{ key: string; sourceStart?: number; mermaidPosition?: string }> = [];
+  private missingMermaidPosition = false;
 
   constructor(
     private readonly transform: (markdown: string) => string = markdown => markdown,
@@ -436,7 +565,7 @@ export class ChatGptMarkdownBuffer {
     }
   }
 
-  observe(segments: ChatGptMarkdownSegment[], now = Date.now()): string {
+  observe(segments: ChatGptMarkdownSegment[], now = Date.now(), verifiedMermaidCopy = false): string {
     const reconciled = this.reconcile(segments);
     if (reconciled instanceof ChatGptMarkdownConsistencyError) {
       this.consistencyError = reconciled;
@@ -444,11 +573,36 @@ export class ChatGptMarkdownBuffer {
     }
     this.consistencyError = undefined;
     this.latest = reconciled.map(snapshotSegment);
+    this.latestMermaidCount = 0;
+    if (verifiedMermaidCopy) this.observedMermaidPositions.length = 0;
+    const matchedPositions = new Set<number>();
+    for (const segment of segments) {
+      if (!segment.mermaidCount) continue;
+      this.latestMermaidCount += segment.mermaidCount;
+      const index = this.observedMermaidPositions.findIndex((previous, index) => !matchedPositions.has(index)
+        && (previous.mermaidPosition !== undefined && segment.mermaidPosition !== undefined
+          ? previous.mermaidPosition === segment.mermaidPosition
+          : previous.sourceStart !== undefined && segment.sourceStart !== undefined
+            ? previous.sourceStart === segment.sourceStart : previous.key === segment.key));
+      if (index < 0) {
+        matchedPositions.add(this.observedMermaidPositions.length);
+        this.observedMermaidPositions.push({ key: segment.key, sourceStart: segment.sourceStart, mermaidPosition: segment.mermaidPosition });
+      } else {
+        const previous = this.observedMermaidPositions[index]!;
+        previous.key = segment.key;
+        previous.sourceStart = segment.sourceStart ?? previous.sourceStart;
+        previous.mermaidPosition = segment.mermaidPosition ?? previous.mermaidPosition;
+        matchedPositions.add(index);
+      }
+    }
+    this.missingMermaidPosition = matchedPositions.size < this.observedMermaidPositions.length;
+    this.observedMermaidCount = verifiedMermaidCopy ? this.latestMermaidCount
+      : Math.max(this.observedMermaidCount, this.latestMermaidCount);
     // A compaction summary is delivered atomically. Until finish(), edits and reordering
     // revise an undelivered draft rather than contradicting text already sent to Codex.
     if (this.delivery === "complete") return "";
 
-    const referenceIndex = reconciled.findIndex(segment => segment.mutableReference);
+    const referenceIndex = reconciled.findIndex(segment => segment.mutableReference || segment.mermaidCount);
     if (referenceIndex >= 0) {
       const prefix = new Set(reconciled.slice(0, referenceIndex).map(segment => this.candidateId(segment)));
       this.referencePrefix = this.referencePrefix
@@ -469,6 +623,8 @@ export class ChatGptMarkdownBuffer {
         && previous.sourceStart === segment.sourceStart
         && previous.sourceEnd === segment.sourceEnd
         && Boolean(previous.mutableReference) === Boolean(segment.mutableReference)
+        && previous.mermaidCount === segment.mermaidCount
+        && previous.pendingMermaid === segment.pendingMermaid
         && sameLinkTargets(previous.linkTargets, segment.linkTargets);
       this.candidates.set(candidateId, {
         ...snapshotSegment(segment),
@@ -496,7 +652,7 @@ export class ChatGptMarkdownBuffer {
       if (!candidate?.streamable || candidate.streamableAt === undefined) break;
       if (now - Math.max(candidate.changedAt, candidate.streamableAt) < this.stabilityMs) break;
       delta += this.commit(candidate);
-      this.committed.push(this.committedSegment(candidate));
+      this.committed.push(snapshotSegment(candidate));
       this.candidates.delete(candidateId);
       committedCount += 1;
     }
@@ -506,14 +662,32 @@ export class ChatGptMarkdownBuffer {
 
   finish(): { markdown: string; delta: string } {
     if (this.consistencyError) throw this.consistencyError;
+    if (this.needsMermaidRecovery) {
+      throw new ChatGptMarkdownConsistencyError("ChatGPT completed without recovering every Mermaid diagram source and position");
+    }
     let delta = "";
     for (const segment of this.latest) {
       delta += this.commit(segment);
-      this.committed.push(this.committedSegment(segment));
+      this.committed.push(snapshotSegment(segment));
     }
     this.candidates.clear();
     this.latest = [];
     return { markdown: this.markdown, delta };
+  }
+
+  get needsMermaidRecovery(): boolean {
+    return this.latestMermaidCount < this.observedMermaidCount
+      || this.missingMermaidPosition
+      || this.latest.some(segment => segment.pendingMermaid);
+  }
+
+  recoverMermaidFromCopy(copiedMarkdown: string, now = Date.now()): string | undefined {
+    if (this.consistencyError) return undefined;
+    // Include already delivered blocks even if the browser virtualized their DOM.
+    const recovered = recoverChatGptMermaidFromCopy([...this.committed, ...this.latest], copiedMarkdown);
+    if (!recovered) return undefined;
+    const delta = this.observe(recovered, now, true);
+    return this.consistencyError || this.needsMermaidRecovery ? undefined : delta;
   }
 
   currentSnapshotIsConsistent(): boolean {
@@ -529,7 +703,7 @@ export class ChatGptMarkdownBuffer {
     let lastRangedIndex = this.committed.findLastIndex(segment => segment.sourceEnd !== undefined);
     let lastRangedCommitted = this.committed[lastRangedIndex];
     let lastCommittedEnd = lastRangedCommitted?.sourceEnd;
-    const hydratedRanges: Array<{ index: number; segment: CommittedChatGptMarkdownSegment }> = [];
+    const hydratedRanges: Array<{ index: number; segment: ChatGptMarkdownSegment }> = [];
     let highestCommittedIndex = -1;
     const matchedCommitted = new Set<number>();
     let sawPending = false;
@@ -680,21 +854,10 @@ export class ChatGptMarkdownBuffer {
       : `key:${segment.key}`;
   }
 
-  private committedSegment(segment: ChatGptMarkdownSegment): CommittedChatGptMarkdownSegment {
-    return {
-      key: segment.key,
-      ...(segment.tag ? { tag: segment.tag } : {}),
-      text: segment.text,
-      ...(segment.linkTargets ? { linkTargets: segment.linkTargets.map(target => ({ ...target })) } : {}),
-      ...(segment.sourceStart !== undefined ? { sourceStart: segment.sourceStart } : {}),
-      ...(segment.sourceEnd !== undefined ? { sourceEnd: segment.sourceEnd } : {}),
-    };
-  }
-
   private changedCommittedBlockError(
     reason: NonNullable<ChatGptMarkdownConsistencyError["diagnostic"]>["reason"],
     observed: ChatGptMarkdownSegment,
-    committed: CommittedChatGptMarkdownSegment,
+    committed: ChatGptMarkdownSegment,
     observedIndex: number,
     committedIndex: number,
   ): ChatGptMarkdownConsistencyError {
