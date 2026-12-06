@@ -4,6 +4,85 @@ import { ChatGptBrowserWorker } from "../src/adapters/chatgpt-web/browser-worker
 import { chatGptHtmlToMarkdown, ChatGptMarkdownBuffer } from "../src/adapters/chatgpt-web/markdown";
 import { readFileSync } from "node:fs";
 
+test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("Copy Response recovers the bound assistant's Markdown without changing the clipboard or preview", async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHATGPT_DOM_TEST_BROWSER, headless: true });
+  try {
+    const page = await browser.newPage();
+    const worker = Object.create(ChatGptBrowserWorker.prototype) as any;
+    const copied = "Start.\n\n```mermaid\nflowchart TD\n  A --> B\n```\n\nEnd.";
+    await page.setContent(`<article id="unrelated"><button data-testid="copy-turn-action-button">Copy</button></article>
+      <article id="turn"><div class="markdown"><p>Start.</p><div data-chatgpt-mermaid-preview><button aria-label="Copy">Diagram copy</button><svg></svg></div><p>End.</p></div>
+      <div class="turn-action-controls"><button aria-label="Copy">Copy Response</button></div></article>`);
+    await page.evaluate(markdown => {
+      const state = { writes: 0, unrelated: 0, original: async (_text: string) => { state.writes++; } };
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: state.original } });
+      Object.assign(window, { copyTest: state });
+      document.querySelector('#turn .turn-action-controls button')!.addEventListener('click', () => { void navigator.clipboard.writeText(markdown); });
+      document.querySelector('#unrelated button')!.addEventListener('click', () => { state.unrelated++; });
+    }, copied);
+    expect(await worker.copyResponseMarkdown(page.locator('#turn'))).toBe(copied);
+    expect(await page.evaluate(() => {
+      const state = (window as any).copyTest;
+      return { writes: state.writes, unrelated: state.unrelated, restored: navigator.clipboard.writeText === state.original };
+    })).toEqual({ writes: 0, unrelated: 0, restored: true });
+    expect(await page.locator('#turn [data-chatgpt-mermaid-preview] svg').count()).toBe(1);
+    expect(await page.locator('#turn [data-chatgpt-mermaid-preview] button').count()).toBe(1);
+    await page.locator('#turn .turn-action-controls').evaluate(node => node.appendChild(node.firstElementChild!.cloneNode(true)));
+    expect(await worker.copyResponseMarkdown(page.locator('#turn'))).toBeUndefined();
+  } finally { await browser.close(); }
+}, 15_000);
+
+test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("Copy Response waits for Markdown after an empty legacy copy event", async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHATGPT_DOM_TEST_BROWSER, headless: true });
+  try {
+    const page = await browser.newPage();
+    const worker = Object.create(ChatGptBrowserWorker.prototype) as any;
+    const source = "flowchart TD\n" + Array.from({ length: 9 }, (_, index) =>
+      `    N${String(index + 1).padStart(2, "0")} --> N${String(index + 2).padStart(2, "0")}`
+    ).join("\n");
+    const copied = `# Ten-node workflow\n\nStart.\n\n\`\`\`mermaid\n${source}\n\`\`\`\n\nEnd.`;
+    await page.setContent(`<article id="turn"><div class="markdown"><h1>Ten-node workflow</h1><p>Start.</p>
+      <div data-chatgpt-mermaid-preview><svg></svg></div><p>End.</p></div>
+      <div class="turn-action-controls"><button aria-label="Copy">Copy Response</button></div></article>`);
+    await page.evaluate(markdown => {
+      const state = { writes: 0, legacyWrites: 0, events: [] as string[] };
+      const originalWrite = async (_items: ClipboardItem[]) => { state.writes++; };
+      const originalWriteText = async (_text: string) => { state.writes++; };
+      const originalExec = () => { state.legacyWrites++; return true; };
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { write: originalWrite, writeText: originalWriteText } });
+      document.execCommand = originalExec;
+      Object.assign(window, { copyTest: { state, originalWrite, originalWriteText, originalExec } });
+      document.querySelector('#turn .turn-action-controls button')!.addEventListener('click', () => {
+        document.getSelection()?.removeAllRanges();
+        state.events.push('execCommand');
+        document.execCommand('copy');
+        setTimeout(() => {
+          state.events.push('write');
+          void navigator.clipboard.write([{
+            types: ['text/plain', 'text/html'],
+            presentationStyle: 'unspecified',
+            getType: async (type: string) => new Blob([type === 'text/plain' ? markdown : '<p>Rendered diagram</p>'], { type }),
+          }]);
+        }, 20);
+      });
+    }, copied);
+    const turn = page.locator('#turn');
+    const snapshot = await worker.responseDomSnapshot(turn, {});
+    const buffer = new ChatGptMarkdownBuffer(undefined, 0);
+    buffer.observe(snapshot.markdownSegments, 0);
+    expect(buffer.needsMermaidRecovery).toBeTrue();
+    const captured = await worker.copyResponseMarkdown(turn);
+    expect(captured).toBe(copied);
+    expect(buffer.recoverMermaidFromCopy(captured)).toBeDefined();
+    expect(buffer.finish().markdown).toBe(copied);
+    expect(await page.evaluate(() => {
+      const { state, originalWrite, originalWriteText, originalExec } = (window as any).copyTest;
+      return { ...state, restored: navigator.clipboard.write === originalWrite
+        && navigator.clipboard.writeText === originalWriteText && document.execCommand === originalExec };
+    })).toEqual({ writes: 0, legacyWrites: 0, events: ['execCommand', 'write'], restored: true });
+  } finally { await browser.close(); }
+}, 15_000);
+
 test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("response scrolling visits intermediate lazy diagrams and extracts the final hydrated source", async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHATGPT_DOM_TEST_BROWSER, headless: true });
   try {

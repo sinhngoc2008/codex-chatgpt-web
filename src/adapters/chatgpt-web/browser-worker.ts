@@ -191,7 +191,14 @@ const CHATGPT_DOM_REVISION_ATTRIBUTES = [
   "hidden",
   "href",
   "data-chatgpt-copy-reference",
+  "data-file-reference",
+  "data-markdown-copy-text",
+  "data-prompt-link-href",
+  "data-prompt-link-label",
   "data-markdown-copy",
+  "data-chatgpt-mermaid-preview",
+  "data-start",
+  "data-end",
   "inert",
   "open",
   "role",
@@ -4123,17 +4130,92 @@ export class ChatGptBrowserWorker {
       const renderedRoots = classified.answerRoots;
       // CHATGPT_MARKDOWN_CONTENT_BEGIN
       const referenceSelector = '[data-chatgpt-copy-reference][data-markdown-copy="contents"]';
-      const referenceScope = `a, button.behavior-btn.entity-underline, ${referenceSelector}`;
+      const promptFileReferenceSelector = 'span[data-file-reference="true"]';
+      const referenceScope = `a, button.behavior-btn.entity-underline, ${referenceSelector}, ${promptFileReferenceSelector}`;
       const literalCodeSelector = 'pre, code, [data-markdown-copy="code-block"]';
       const hiddenReferenceSelector = '[hidden], [aria-hidden="true"], [data-markdown-copy="exclude"], .sr-only, [role="tooltip"]';
+      const mermaidPreviewSelector = '[data-chatgpt-mermaid-preview]';
+      const mermaidCodeSelector = 'code.language-mermaid, .cm-content[data-language="mermaid"]';
+      const mermaidContainerSelector = `${mermaidPreviewSelector}, pre, [data-markdown-copy="code-block"]`;
+      const mermaidOccurrences = (markdownRoot: HTMLElement): HTMLElement[] => [
+        ...(markdownRoot.matches(mermaidContainerSelector) ? [markdownRoot] : []),
+        ...Array.from(markdownRoot.querySelectorAll<HTMLElement>(mermaidContainerSelector)),
+      ].filter(candidate => {
+        const ancestor = candidate.parentElement?.closest(mermaidContainerSelector);
+        return (candidate.matches(mermaidPreviewSelector)
+          || candidate.querySelector(`${mermaidPreviewSelector}, ${mermaidCodeSelector}`))
+          && !(ancestor && markdownRoot.contains(ancestor));
+      });
+      const mermaidDomSource = (occurrence: HTMLElement): string | undefined => {
+        const sources = Array.from(occurrence.querySelectorAll<HTMLElement>(mermaidCodeSelector)).map(node => {
+          if (node.tagName === "CODE") return node.textContent ?? "";
+          const lines = Array.from(node.children);
+          return lines.length > 0 && lines.every(line => line.matches(".cm-line"))
+            ? lines.map(line => line.textContent ?? "").join("\n") : "";
+        }).filter(source => source.trim());
+        return sources.length > 0 && sources.every(source => source === sources[0]) ? sources[0] : undefined;
+      };
+      const mermaidFiberEvidence = (occurrence: HTMLElement): { source?: string; blockIndex?: number } => {
+        // Inspect only the owning preview's current fibers. Never traverse siblings,
+        // alternate fibers or the conversation's parent data structures.
+        type Fiber = { memoizedProps?: Record<string, unknown>; return?: Fiber };
+        const sources = new Set<string>();
+        const indices = new Set<number>();
+        for (const host of [occurrence, ...Array.from(occurrence.querySelectorAll<HTMLElement>(`${mermaidPreviewSelector}, ${mermaidCodeSelector}`))]) {
+          const key = Object.getOwnPropertyNames(host).find(name => name.startsWith("__reactFiber$"));
+          if (!key) continue;
+          let fiber: Fiber | undefined = (host as unknown as Record<string, Fiber>)[key];
+          for (let depth = 0; fiber && depth < 8; depth++, fiber = fiber.return) {
+            const props = fiber.memoizedProps;
+            if (!props || typeof props !== "object") continue;
+            if (props.language !== "mermaid" && props.lang !== "mermaid") continue;
+            if (typeof props.codeBlockIndex === "number" && Number.isSafeInteger(props.codeBlockIndex) && props.codeBlockIndex >= 0) {
+              indices.add(props.codeBlockIndex);
+            }
+            // The live Mermaid renderer passes its original source as content.
+            for (const field of ["content", "code", "source", "value", "children"]) {
+              const value = props[field];
+              if (typeof value === "string" && value.trim()) sources.add(value);
+            }
+          }
+        }
+        return { source: sources.size === 1 ? [...sources][0] : undefined, blockIndex: indices.size === 1 ? [...indices][0] : undefined };
+      };
       const chatGptMarkdownContent = (
         markdownRoot: HTMLElement,
         onClone?: (original: HTMLElement, clone: HTMLElement) => void,
         onReference?: (reference: HTMLElement) => void,
         hasAnchorEvidence?: (anchor: HTMLElement) => boolean,
+        mermaidScope?: string,
       ): HTMLElement => {
         const content = markdownRoot.cloneNode(true) as HTMLElement;
+        const originals = mermaidOccurrences(markdownRoot);
+        const copies = mermaidOccurrences(content);
         onClone?.(markdownRoot, content);
+        for (const candidate of [content, ...Array.from(content.querySelectorAll('[data-codex-mermaid-occurrence], [data-codex-mermaid-position]'))]) {
+          candidate.removeAttribute("data-codex-mermaid-occurrence");
+          candidate.removeAttribute("data-codex-mermaid-position");
+        }
+        // Preserve the occurrence and its enclosing source range before removing UI.
+        // An empty preview remains a positional boundary until its source is recovered.
+        originals.forEach((original, index) => {
+          const copy = copies[index]!;
+          const domSource = mermaidDomSource(original);
+          const fiber = mermaidFiberEvidence(original);
+          const source = domSource ?? fiber.source;
+          if (mermaidScope !== undefined && fiber.blockIndex !== undefined) {
+            copy.setAttribute("data-codex-mermaid-position", JSON.stringify([mermaidScope, fiber.blockIndex]));
+          }
+          copy.setAttribute("data-codex-mermaid-occurrence", domSource !== undefined ? "dom" : source !== undefined ? "react-fiber" : "pending");
+          copy.removeAttribute("data-chatgpt-mermaid-preview");
+          const pre = copy.tagName === "PRE" ? copy : content.ownerDocument.createElement("pre");
+          const code = content.ownerDocument.createElement("code");
+          code.className = "language-mermaid";
+          code.textContent = source ?? "";
+          copy.textContent = "";
+          pre.appendChild(code);
+          if (pre !== copy) copy.appendChild(pre);
+        });
         const projectedReferences = new WeakSet<HTMLElement>();
         const markReference = (reference: HTMLElement): void => {
           projectedReferences.add(reference);
@@ -4182,19 +4264,6 @@ export class ChatGptBrowserWorker {
         for (const widget of Array.from(content.querySelectorAll(
           ".chart-widget-container, [data-code-block-preview-pane], script, style, svg, img, picture, source",
         ))) widget.remove();
-        // #974: Mermaid previews mount as top-level `[data-chatgpt-mermaid-preview]` DIVs without
-        // source ranges and can remount after later prose has already streamed. Remove preview-only
-        // shells so remounts do not create empty unanchored DIV blocks, while keeping any code view.
-        for (const preview of Array.from(content.querySelectorAll("[data-chatgpt-mermaid-preview]"))) {
-          if (preview.closest("pre, code")) continue;
-          if (!preview.querySelector('pre, code, [data-markdown-copy="code-block"], .cm-content[data-language]')) {
-            preview.remove();
-          } else {
-            for (const chrome of Array.from(preview.querySelectorAll('[data-block-actions="true"][data-markdown-copy="exclude"]'))) {
-              if (!chrome.closest("pre, code")) chrome.remove();
-            }
-          }
-        }
         for (const button of Array.from(content.querySelectorAll("button"))) {
           // Follow-up labels also live in hidden sizing siblings; removing only buttons leaks them.
           if (button.classList.contains("group/suggested-followup")) {
@@ -4286,6 +4355,9 @@ export class ChatGptBrowserWorker {
         pendingLinks: boolean;
         mutableReference: boolean;
         linkTargets: ChatGptLinkTarget[];
+        mermaidCount?: number;
+        mermaidPosition?: string;
+        pendingMermaid?: boolean;
         group?: string;
         sourceStart?: number;
         sourceEnd?: number;
@@ -4342,6 +4414,18 @@ export class ChatGptBrowserWorker {
               hiddenControls.push(copied.currentNode);
             } else if (candidate.tagName === "A" && !candidate.closest(`${literalCodeSelector}, button, .katex`)) {
               anchorEvidence.set(copied.currentNode, candidate.getAttribute("href"));
+            } else if (candidate.matches(promptFileReferenceSelector)
+              && !candidate.closest(`a, ${literalCodeSelector}, button, .katex`)) {
+              // ChatGPT renders original local Markdown links as inline mentions.
+              // Require agreement between the original destination and copy metadata.
+              const href = candidate.getAttribute("data-prompt-link-href");
+              const label = candidate.getAttribute("data-prompt-link-label");
+              if (href && href === candidate.getAttribute("data-markdown-copy-text")
+                && href === href.trim() && !/[\u0000-\u001f\u007f<>]/.test(href)
+                && (/^\/[^/]/.test(href) || /^[a-z]:[\\/]/i.test(href))
+                && label && label === candidate.textContent?.trim()) {
+                anchorEvidence.set(copied.currentNode, href);
+              }
             }
           }
         } while (source.nextNode() && copied.nextNode());
@@ -4380,7 +4464,7 @@ export class ChatGptBrowserWorker {
         let mutableReference = false;
         for (const candidate of [element, ...element.querySelectorAll<HTMLElement>(`a, span, ${referenceSelector}`)]) {
           if (candidate.closest(`${literalCodeSelector}, .katex`)) continue;
-          if (candidate.matches(referenceSelector)) mutableReference = true;
+          if (candidate.matches(`${referenceSelector}, ${promptFileReferenceSelector}`)) mutableReference = true;
           if (unresolvedReferences.has(candidate)) {
             candidate.setAttribute("data-codex-link-occurrence", String(occurrence++));
             mutableReference = true;
@@ -4390,7 +4474,8 @@ export class ChatGptBrowserWorker {
           if (!anchorEvidence.has(candidate) || !label) continue;
           candidate.setAttribute("data-codex-link-occurrence", String(occurrence));
           const href = anchorEvidence.get(candidate);
-          if (href?.trim()) linkTargets.push({ occurrence, label, href, source: "anchor" });
+          if (href?.trim()) linkTargets.push({ occurrence, label, href,
+            source: candidate.matches(promptFileReferenceSelector) ? "verified-reference" : "anchor" });
           else pendingLinks = true;
           occurrence++;
         }
@@ -4404,15 +4489,22 @@ export class ChatGptBrowserWorker {
       // children are flattened. Carry its boundary onto the first existing
       // segment, without changing the source node, tag or range of that segment.
       const projectSegment = (element: HTMLElement, rootReference?: HTMLElement) => {
+        const diagrams = [element, ...Array.from(element.querySelectorAll('[data-codex-mermaid-occurrence]'))]
+          .filter(candidate => candidate.hasAttribute("data-codex-mermaid-occurrence"));
+        const mermaid = diagrams.length ? {
+          mermaidCount: diagrams.length,
+          mermaidPosition: diagrams.length === 1 ? diagrams[0]!.getAttribute("data-codex-mermaid-position") ?? undefined : undefined,
+          pendingMermaid: diagrams.some(candidate => candidate.getAttribute("data-codex-mermaid-occurrence") === "pending"),
+        } : {};
         if (rootReference && unresolvedReferences.has(rootReference)) {
           const shell = document.createElement("div");
           shell.append(cloneSegmentNode(element));
           unresolvedReferences.add(shell);
           const links = linkState(shell);
-          return { html: shell.outerHTML, ...links };
+          return { html: shell.outerHTML, ...links, ...mermaid };
         }
         const links = linkState(element);
-        return { html: element.outerHTML, ...links, mutableReference: links.mutableReference || rootReference !== undefined };
+        return { html: element.outerHTML, ...links, ...mermaid, mutableReference: links.mutableReference || rootReference !== undefined };
       };
       const appendBlockSegment = (child: HTMLElement, rootReference?: HTMLElement) => {
         const tag = child.tagName.toLowerCase();
@@ -4457,8 +4549,15 @@ export class ChatGptBrowserWorker {
       };
       let answerContentRoots: HTMLElement[];
       try {
-        answerContentRoots = renderedRoots.map(root => chatGptMarkdownContent(
+        // The buffer belongs to this response turn. A single renderer can acquire
+        // a search-unit or message ID during finalization without changing its code indices.
+        // Multiple renderers still need distinct, unambiguous scopes.
+        const scopes = renderedRoots.map(root => renderedRoots.length === 1 ? "single-answer"
+          : root.closest("[data-content-search-unit-key]")?.getAttribute("data-content-search-unit-key")
+            ?? root.closest("[data-chatgpt-selection-message-id]")?.getAttribute("data-chatgpt-selection-message-id") ?? undefined);
+        answerContentRoots = renderedRoots.map((root, index) => chatGptMarkdownContent(
           root, rememberClone, reference => unresolvedReferences.add(reference), anchor => anchorEvidence.has(anchor),
+          scopes[index] !== undefined && scopes.filter(scope => scope === scopes[index]).length === 1 ? scopes[index] : undefined,
         ));
       } catch (error) {
         // Carry extraction failures as data: Playwright does not preserve custom
@@ -4469,16 +4568,20 @@ export class ChatGptBrowserWorker {
         throw error;
       }
       answerContentRoots.forEach((markdownRoot) => {
+        if (markdownRoot.hasAttribute("data-codex-mermaid-occurrence")) {
+          appendBlockSegment(markdownRoot);
+          return;
+        }
         const children = [...markdownRoot.children] as HTMLElement[];
         const hasBlockChildren = children.some(child => blockMarkdownTags.has(child.tagName.toLowerCase()));
         if (!hasBlockChildren) {
-          const links = linkState(markdownRoot);
-          if (markdownRoot.innerHTML.trim() || links.mutableReference) flattenedMarkdownSegments.push({
+          const projection = projectSegment(markdownRoot);
+          if (markdownRoot.innerHTML.trim() || projection.mutableReference || projection.mermaidCount) flattenedMarkdownSegments.push({
             nodeKey: nodeKey(markdownRoot),
             tag: "root",
-            html: unresolvedReferences.has(markdownRoot) ? markdownRoot.outerHTML : markdownRoot.innerHTML,
             text: markdownText(markdownRoot),
-            ...links,
+            ...projection,
+            html: unresolvedReferences.has(markdownRoot) ? markdownRoot.outerHTML : markdownRoot.innerHTML,
             ...sourceRange(markdownRoot),
           });
           return;
@@ -4497,8 +4600,8 @@ export class ChatGptBrowserWorker {
           const shell = document.createElement("span");
           nodes.forEach(node => shell.append(cloneSegmentNode(node)));
           const text = markdownText(shell);
-          const links = linkState(shell);
-          if (text || links.mutableReference) {
+          const projection = projectSegment(shell, rootReference());
+          if (text || projection.mutableReference || projection.mermaidCount) {
             const rangedElements = nodes.flatMap(node => node instanceof Element
               ? [node, ...node.querySelectorAll<HTMLElement>("[data-start][data-end]")]
               : []);
@@ -4509,7 +4612,7 @@ export class ChatGptBrowserWorker {
               nodeKey: nodeKey(nodes[0]!),
               tag: "inline",
               text,
-              ...projectSegment(shell, rootReference()),
+              ...projection,
               ...(ranges.length > 0 ? {
                 sourceStart: Math.min(...ranges.map(range => range.sourceStart)),
                 sourceEnd: Math.max(...ranges.map(range => range.sourceEnd)),
@@ -4540,6 +4643,7 @@ export class ChatGptBrowserWorker {
         ...(segment.sourceEnd !== undefined ? { sourceEnd: segment.sourceEnd } : {}),
         streamable: index < segments.length - 1 && !segment.pendingLinks,
         ...(segment.mutableReference ? { mutableReference: true } : {}),
+        ...(segment.mermaidCount ? { mermaidCount: segment.mermaidCount, mermaidPosition: segment.mermaidPosition, pendingMermaid: segment.pendingMermaid } : {}),
         linkTargets: segment.linkTargets,
       }));
       const rendered = renderedRoots.at(-1);
@@ -4690,12 +4794,7 @@ export class ChatGptBrowserWorker {
           visibleText: answerContentRoots.map(markdownText).filter(Boolean).join("\n\n"),
           fullHtml: answerContentRoots.map(candidate => candidate.innerHTML).join(""),
           markdownSegments,
-          pendingMermaid: renderedRoots.some(candidate =>
-            Array.from(candidate.querySelectorAll("[data-chatgpt-mermaid-preview]")).some(preview =>
-              !preview.closest("pre, code")
-              && !preview.querySelector('pre, code, [data-markdown-copy="code-block"], .cm-content[data-language]'),
-            ),
-          ),
+          pendingMermaid: markdownSegments.some(segment => segment.pendingMermaid),
           completionActionVisible: completionAction !== undefined,
           stoppedThinkingVisible,
           traceBlocks,
@@ -4704,7 +4803,8 @@ export class ChatGptBrowserWorker {
     }, {
       completionActionSelector: CHATGPT_COMPLETION_ACTION_SELECTOR,
       stoppedThinkingLabels: [...CHATGPT_STOPPED_THINKING_LABELS],
-      knownKey: cache?.key,
+      // Fiber props can hydrate without a DOM mutation.
+      knownKey: cache?.snapshot?.markdownSegments.some(segment => segment.mermaidCount) ? undefined : cache?.key,
       attributeFilter: [...CHATGPT_DOM_REVISION_ATTRIBUTES],
     }, { timeout: 2_000 }).catch(() => undefined);
     if (observed?.extractionError) throw new Error(observed.extractionError);
@@ -4726,6 +4826,63 @@ export class ChatGptBrowserWorker {
       .map(stripChatGptTraceControlSuffix)
       .filter(block => block.text.length > 0 && !isChatGptTraceControl(block));
     return snapshot;
+  }
+
+  private async copyResponseMarkdown(responseTurn: Locator): Promise<string | undefined> {
+    // Capture only the current assistant's Copy Response payload. Never read or
+    // overwrite the user's clipboard, and restore the page APIs on every exit.
+    return responseTurn.evaluate(async root => {
+      const answerSelector = '.markdown, [data-markdown-text-style="assistant-message"], [class*="_DilResponseRoot"]';
+      const answers = [...root.querySelectorAll<HTMLElement>(answerSelector)]
+        .filter(element => !element.parentElement?.closest(answerSelector) && element.getClientRects().length > 0);
+      const answer = answers.at(-1);
+      if (!answer) return undefined;
+      const buttons = [...root.querySelectorAll<HTMLButtonElement>(
+        'button[data-testid="copy-turn-action-button"], .turn-action-controls button[aria-label="Copy"]',
+      )].filter(button => !button.disabled && button.getClientRects().length > 0
+        && !button.closest(answerSelector)
+        && Boolean(answer.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING));
+      if (buttons.length !== 1 || !navigator.clipboard) return undefined;
+      const restore: Array<() => void> = [];
+      const replace = (target: object, key: string, value: unknown): void => {
+        const descriptor = Object.getOwnPropertyDescriptor(target, key);
+        Object.defineProperty(target, key, { configurable: true, writable: true, value });
+        restore.push(() => {
+          if (descriptor) Object.defineProperty(target, key, descriptor);
+          else Reflect.deleteProperty(target, key);
+        });
+      };
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      let resolveCopy!: (value: string | undefined) => void;
+      const copied = new Promise<string | undefined>(resolve => { resolveCopy = resolve; });
+      const capture = (value: string | undefined): void => {
+        // ChatGPT can issue an empty legacy copy before writing the Markdown.
+        // Keep the interceptors installed until a non-empty payload or timeout.
+        if (typeof value === "string" && value.trim().length > 0) resolveCopy(value);
+      };
+      try {
+        replace(navigator.clipboard, 'writeText', async (value: string) => { capture(value); });
+        replace(navigator.clipboard, 'write', async (items: ClipboardItem[]) => {
+          const item = items.find(candidate => candidate.types.includes('text/plain'));
+          capture(item ? await (await item.getType('text/plain')).text() : undefined);
+        });
+        const originalExec = document.execCommand.bind(document);
+        replace(document, 'execCommand', (command: string, showUI?: boolean, value?: string) => {
+          if (command.toLowerCase() !== 'copy') return originalExec(command, showUI, value);
+          const active = document.activeElement;
+          if (active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement) {
+            capture(active.value.slice(active.selectionStart ?? 0, active.selectionEnd ?? 0));
+          } else capture(document.getSelection()?.toString());
+          return true;
+        });
+        timeout = setTimeout(() => resolveCopy(undefined), 1500);
+        buttons[0]!.click();
+        return await copied;
+      } finally {
+        if (timeout !== undefined) clearTimeout(timeout);
+        for (const restoreProperty of restore.reverse()) restoreProperty();
+      }
+    }, undefined, { timeout: 2_000 }).catch(() => undefined);
   }
 
   private async stalledTurnDiagnostic(page: Page, responseTurn: Locator): Promise<string> {
@@ -5632,9 +5789,6 @@ export class ChatGptBrowserWorker {
           }
           const textDelta = (() => {
             try {
-              // A lazy diagram may insert source ahead of later prose. Hold that
-              // projection until it renders or the bounded final rendering pass ends.
-              if (snapshot.pendingMermaid && (!finalizing || finalRenderingPending)) return "";
               return markdownBuffer.observe(snapshot.markdownSegments);
             } catch (error) {
               return throwMarkdownConsistencyError(error);
@@ -5668,35 +5822,46 @@ export class ChatGptBrowserWorker {
             if (scrollState === "moving") {
               throw chatGptResponseIncompleteError("ChatGPT response viewport did not reach the bottom before the final rendering deadline");
             }
-            if (turn.completionFence) {
-              if (completionFenceRevision === undefined) {
-                const revision = await turn.completionFence.begin();
-                if (revision === undefined) {
-                  await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
-                  continue;
-                }
-                completionFenceRevision = revision;
-                // The fence revision is captured after this DOM projection. Force one fresh read
-                // before commit so an MCP activity that just settled cannot disappear between a
-                // stale cached completion and the broker's terminal decision.
-                responseDomCache.key = undefined;
-                responseDomCache.snapshot = undefined;
+            if (turn.completionFence && completionFenceRevision === undefined) {
+              const revision = await turn.completionFence.begin();
+              if (revision === undefined) {
                 await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
                 continue;
               }
-              if (!await turn.completionFence.commit(completionFenceRevision)) {
-                completionFenceRevision = undefined;
-                responseDomCache.key = undefined;
-                responseDomCache.snapshot = undefined;
-                await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
-                continue;
-              }
+              completionFenceRevision = revision;
+              // The fence revision is captured after this DOM projection. Force one fresh read
+              // before commit so an MCP activity that just settled cannot disappear between a
+              // stale cached completion and the broker's terminal decision.
+              responseDomCache.key = undefined;
+              responseDomCache.snapshot = undefined;
+              await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
+              continue;
             }
             if (snapshot.visibleText === "api_tool unavailable") {
               throw new Error("ChatGPT selected mode rejected the Codex Native MCP tool (api_tool unavailable)");
             }
-            if (snapshot.pendingMermaid) {
-              console.warn(`[chatgpt-web] browser turn ${turn.traceId} completed with a Mermaid preview that did not expose its source`);
+            if (markdownBuffer.needsMermaidRecovery) {
+              const copied = await withBrowserTurnAbort(this.copyResponseMarkdown(responseTurn.locator), turn.abortSignal);
+              const afterCopy = await this.responseDomSnapshot(responseTurn.locator, responseDomCache);
+              if (!afterCopy.responsePresent || !afterCopy.completionActionVisible || afterCopy.fullHtml !== snapshot.fullHtml) {
+                completionFenceRevision = undefined;
+                continue;
+              }
+              const delta = copied ? markdownBuffer.recoverMermaidFromCopy(copied) : undefined;
+              if (delta === undefined) {
+                throwMarkdownConsistencyError(new ChatGptMarkdownConsistencyError(
+                  "ChatGPT completed without recovering every Mermaid diagram source and position",
+                ));
+              }
+              if (delta) emitMarkdownDelta(delta);
+            }
+            if (turn.completionFence && completionFenceRevision !== undefined
+              && !await turn.completionFence.commit(completionFenceRevision)) {
+              completionFenceRevision = undefined;
+              responseDomCache.key = undefined;
+              responseDomCache.snapshot = undefined;
+              await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
+              continue;
             }
             const final = (() => {
               try {
