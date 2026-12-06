@@ -316,6 +316,21 @@ test("Copy reconciliation accepts equivalent table delimiters in a two-diagram l
   expect(markdown).toEndWith("WORKFLOW\\_COMPLETE");
 });
 
+test("Copy reconciliation preserves marked inline code surrounding an unresolved Mermaid preview", async () => {
+  const final = await snapshot(`<section id="turn"><div class="markdown">
+    <p>Không có thẻ <span data-markdown-copy="inline-code">&lt;img&gt;</span> hay <span data-markdown-copy="inline-code">&lt;svg&gt;</span>.</p>
+    <div data-chatgpt-mermaid-preview></div>
+    <p>Không có thuộc tính <span data-markdown-copy="inline-code">src</span>.</p>
+    </div></section>`);
+  const copied = "Không có thẻ `<img>` hay `<svg>`.\n\n```mermaid\ngraph TD\nA-->B\n```\n\nKhông có thuộc tính `src`.";
+  const buffer = new ChatGptMarkdownBuffer(undefined, 0);
+  buffer.observe(final.markdownSegments, 0);
+  expect(buffer.needsMermaidRecovery).toBeTrue();
+  expect(buffer.recoverMermaidFromCopy(copied.replace("`src`", "`href`"))).toBeUndefined();
+  expect(buffer.recoverMermaidFromCopy(copied)).toBeDefined();
+  expect(buffer.finish().markdown).toBe(copied);
+});
+
 test("Copy reconciliation includes a virtualized committed prefix and verifies literal ordinary code", async () => {
   const [before, after] = await snapshots(`<section id="turn"><div class="markdown">
     <p id="prefix" data-start="0" data-end="6">Start.</p>
