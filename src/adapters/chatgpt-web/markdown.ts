@@ -375,10 +375,19 @@ export function recoverChatGptMermaidFromCopy(
     .replace(/^ {0,3}\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*$/gm, row => row.replace(/[ \t]/g, "").replace(/-+/g, "---"))
     .replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~])/g, "$1")
     .replace(/\s+/g, " ").trim();
-  const normalize = (value: string): string => {
+  // Use the same fence parser for copied Markdown and projected DOM blocks.
+  // Copy recovery requires complete fences; projected prose may contain literal delimiters.
+  const normalize = (value: string, copied?: Map<number, string[]>): string | undefined => {
     const lines = value.replace(/\r\n?/g, "\n").split("\n");
-    const parts: string[] = [];
+    let text = "";
     let prose: string[] = [];
+    const append = (part: string): void => {
+      if (part) text += text ? ` ${part}` : part;
+    };
+    const flushProse = (): void => {
+      append(normalizeProse(prose.join("\n")));
+      prose = [];
+    };
     for (let index = 0; index < lines.length; index++) {
       const opening = lines[index]!.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
       if (!opening) { prose.push(lines[index]!); continue; }
@@ -386,42 +395,32 @@ export function recoverChatGptMermaidFromCopy(
       const closing = new RegExp(`^ {0,3}${fence[0]}{${fence.length},}[ \\t]*$`);
       let end = index + 1;
       while (end < lines.length && !closing.test(lines[end]!)) end++;
-      if (end === lines.length) { prose.push(lines[index]!); continue; }
-      parts.push(normalizeProse(prose.join("\n")));
-      prose = [];
-      // Fence delimiters may differ, but code whitespace and escapes are literal.
-      parts.push(`\u0000${JSON.stringify([opening[2]!.trim(), lines.slice(index + 1, end)])}\u0000`);
+      if (end === lines.length) {
+        if (copied) return undefined;
+        prose.push(lines[index]!);
+        continue;
+      }
+      flushProse();
+      const language = opening[2]!.trim();
+      const body = lines.slice(index + 1, end);
+      if (copied && /^mermaid(?:\s|$)/i.test(language)) {
+        const source = body.join("\n");
+        if (!source.trim()) return undefined;
+        const group = copied.get(text.length) ?? [];
+        group.push(source);
+        copied.set(text.length, group);
+      } else {
+        // Fence delimiters may differ, but code whitespace and escapes are literal.
+        append(`\u0000${JSON.stringify([language, body])}\u0000`);
+      }
       index = end;
     }
-    parts.push(normalizeProse(prose.join("\n")));
-    return parts.filter(Boolean).join(" ");
+    flushProse();
+    return text;
   };
-  const append = (prefix: string, value: string): string => [prefix, normalize(value)].filter(Boolean).join(" ");
-  const lines = copiedMarkdown.replace(/\r\n?/g, "\n").split("\n");
   const copied = new Map<number, string[]>();
-  let prose = "";
-  let chunk: string[] = [];
-  for (let index = 0; index < lines.length; index++) {
-    const opening = lines[index]!.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-    if (!opening) { chunk.push(lines[index]!); continue; }
-    const fence = opening[1]!;
-    const closing = new RegExp(`^ {0,3}${fence[0]}{${fence.length},}[ \\t]*$`);
-    let end = index + 1;
-    while (end < lines.length && !closing.test(lines[end]!)) end++;
-    if (end === lines.length) return undefined;
-    if (/^mermaid(?:\s|$)/i.test(opening[2]!.trim())) {
-      prose = append(prose, chunk.join("\n"));
-      chunk = [];
-      const source = lines.slice(index + 1, end).join("\n");
-      if (!source.trim()) return undefined;
-      const group = copied.get(prose.length) ?? [];
-      group.push(source);
-      copied.set(prose.length, group);
-    } else chunk.push(...lines.slice(index, end + 1));
-    index = end;
-  }
-  prose = append(prose, chunk.join("\n"));
-  if (!copied.size) return undefined;
+  const prose = normalize(copiedMarkdown, copied);
+  if (prose === undefined || !copied.size) return undefined;
 
   const ordinary: ChatGptMarkdownSegment[] = [];
   const boundaries = new Map<number, number>([[0, 0]]);
@@ -441,10 +440,10 @@ export function recoverChatGptMermaidFromCopy(
       observed.set(projected.length, group);
       continue;
     }
-    const value = chatGptHtmlToMarkdown(segment.html, segment.linkTargets);
-    if (!normalize(value)) return undefined;
+    const value = normalize(chatGptHtmlToMarkdown(segment.html, segment.linkTargets));
+    if (!value) return undefined;
     ordinary.push(segment);
-    projected = append(projected, value);
+    projected += projected ? ` ${value}` : value;
     boundaries.set(projected.length, ordinary.length);
   }
   if (projected !== prose || [...copied.keys()].some(offset => !boundaries.has(offset))) return undefined;
@@ -454,16 +453,19 @@ export function recoverChatGptMermaidFromCopy(
     // Every recovered source must map to a distinct copied fence in order.
     // Empty duplicate preview shells at the same proven gap may be reconciled
     // against the original fence count, but never deduplicate equal source text.
+    const normalizedSources = sources.map(source => source.replace(/\n$/, ""));
     let next = 0;
-    for (const occurrence of occurrences) {
+    for (const [index, occurrence] of occurrences.entries()) {
       if (occurrence.source === undefined) continue;
       const source = occurrence.source.replace(/\r\n?/g, "\n").replace(/\n$/, "");
-      const match = sources.findIndex((candidate, index) => index >= next && candidate.replace(/\n$/, "") === source);
-      if (match < 0) return undefined;
-      next = match + 1;
+      if (sources.length === occurrences.length) {
+        if (normalizedSources[index] !== source) return undefined;
+      } else {
+        while (next < normalizedSources.length && normalizedSources[next] !== source) next++;
+        if (next === normalizedSources.length) return undefined;
+        next++;
+      }
     }
-    if (sources.length === occurrences.length && occurrences.some((occurrence, index) => occurrence.source !== undefined
-      && occurrence.source.replace(/\r\n?/g, "\n").replace(/\n$/, "") !== sources[index]!.replace(/\n$/, ""))) return undefined;
   }
   const recovered: ChatGptMarkdownSegment[] = [];
   for (const [offset, index] of boundaries) {
@@ -493,8 +495,6 @@ interface ChatGptMarkdownCandidate extends ChatGptMarkdownSegment {
   changedAt: number;
   streamableAt?: number;
 }
-
-type CommittedChatGptMarkdownSegment = ChatGptMarkdownSegment;
 
 function sameLinkTargets(left: readonly ChatGptLinkTarget[] = [], right: readonly ChatGptLinkTarget[] = []): boolean {
   return left.length === right.length && left.every((target, index) => {
@@ -544,7 +544,7 @@ export class ChatGptMarkdownConsistencyError extends Error {
  */
 export class ChatGptMarkdownBuffer {
   private readonly candidates = new Map<string, ChatGptMarkdownCandidate>();
-  private readonly committed: CommittedChatGptMarkdownSegment[] = [];
+  private readonly committed: ChatGptMarkdownSegment[] = [];
   private latest: ChatGptMarkdownSegment[] = [];
   private markdown = "";
   private lastGroup: string | undefined;
@@ -573,10 +573,12 @@ export class ChatGptMarkdownBuffer {
     }
     this.consistencyError = undefined;
     this.latest = reconciled.map(snapshotSegment);
-    this.latestMermaidCount = segments.reduce((count, segment) => count + (segment.mermaidCount ?? 0), 0);
+    this.latestMermaidCount = 0;
     if (verifiedMermaidCopy) this.observedMermaidPositions.length = 0;
     const matchedPositions = new Set<number>();
-    for (const segment of segments.filter(segment => segment.mermaidCount)) {
+    for (const segment of segments) {
+      if (!segment.mermaidCount) continue;
+      this.latestMermaidCount += segment.mermaidCount;
       const index = this.observedMermaidPositions.findIndex((previous, index) => !matchedPositions.has(index)
         && (previous.mermaidPosition !== undefined && segment.mermaidPosition !== undefined
           ? previous.mermaidPosition === segment.mermaidPosition
@@ -650,7 +652,7 @@ export class ChatGptMarkdownBuffer {
       if (!candidate?.streamable || candidate.streamableAt === undefined) break;
       if (now - Math.max(candidate.changedAt, candidate.streamableAt) < this.stabilityMs) break;
       delta += this.commit(candidate);
-      this.committed.push(this.committedSegment(candidate));
+      this.committed.push(snapshotSegment(candidate));
       this.candidates.delete(candidateId);
       committedCount += 1;
     }
@@ -666,7 +668,7 @@ export class ChatGptMarkdownBuffer {
     let delta = "";
     for (const segment of this.latest) {
       delta += this.commit(segment);
-      this.committed.push(this.committedSegment(segment));
+      this.committed.push(snapshotSegment(segment));
     }
     this.candidates.clear();
     this.latest = [];
@@ -701,7 +703,7 @@ export class ChatGptMarkdownBuffer {
     let lastRangedIndex = this.committed.findLastIndex(segment => segment.sourceEnd !== undefined);
     let lastRangedCommitted = this.committed[lastRangedIndex];
     let lastCommittedEnd = lastRangedCommitted?.sourceEnd;
-    const hydratedRanges: Array<{ index: number; segment: CommittedChatGptMarkdownSegment }> = [];
+    const hydratedRanges: Array<{ index: number; segment: ChatGptMarkdownSegment }> = [];
     let highestCommittedIndex = -1;
     const matchedCommitted = new Set<number>();
     let sawPending = false;
@@ -852,14 +854,10 @@ export class ChatGptMarkdownBuffer {
       : `key:${segment.key}`;
   }
 
-  private committedSegment(segment: ChatGptMarkdownSegment): CommittedChatGptMarkdownSegment {
-    return snapshotSegment(segment);
-  }
-
   private changedCommittedBlockError(
     reason: NonNullable<ChatGptMarkdownConsistencyError["diagnostic"]>["reason"],
     observed: ChatGptMarkdownSegment,
-    committed: CommittedChatGptMarkdownSegment,
+    committed: ChatGptMarkdownSegment,
     observedIndex: number,
     committedIndex: number,
   ): ChatGptMarkdownConsistencyError {

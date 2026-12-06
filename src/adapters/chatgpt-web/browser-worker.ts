@@ -4136,18 +4136,18 @@ export class ChatGptBrowserWorker {
       const hiddenReferenceSelector = '[hidden], [aria-hidden="true"], [data-markdown-copy="exclude"], .sr-only, [role="tooltip"]';
       const mermaidPreviewSelector = '[data-chatgpt-mermaid-preview]';
       const mermaidCodeSelector = 'code.language-mermaid, .cm-content[data-language="mermaid"]';
+      const mermaidEvidenceSelector = `${mermaidPreviewSelector}, ${mermaidCodeSelector}`;
       const mermaidContainerSelector = `${mermaidPreviewSelector}, pre, [data-markdown-copy="code-block"]`;
       const mermaidOccurrences = (markdownRoot: HTMLElement): HTMLElement[] => [
         ...(markdownRoot.matches(mermaidContainerSelector) ? [markdownRoot] : []),
         ...Array.from(markdownRoot.querySelectorAll<HTMLElement>(mermaidContainerSelector)),
       ].filter(candidate => {
         const ancestor = candidate.parentElement?.closest(mermaidContainerSelector);
-        return (candidate.matches(mermaidPreviewSelector)
-          || candidate.querySelector(`${mermaidPreviewSelector}, ${mermaidCodeSelector}`))
-          && !(ancestor && markdownRoot.contains(ancestor));
+        return !(ancestor && markdownRoot.contains(ancestor))
+          && (candidate.matches(mermaidPreviewSelector) || candidate.querySelector(mermaidEvidenceSelector));
       });
-      const mermaidDomSource = (occurrence: HTMLElement): string | undefined => {
-        const sources = Array.from(occurrence.querySelectorAll<HTMLElement>(mermaidCodeSelector)).map(node => {
+      const mermaidDomSource = (descendants: HTMLElement[]): string | undefined => {
+        const sources = descendants.filter(node => node.matches(mermaidCodeSelector)).map(node => {
           if (node.tagName === "CODE") return node.textContent ?? "";
           const lines = Array.from(node.children);
           return lines.length > 0 && lines.every(line => line.matches(".cm-line"))
@@ -4155,17 +4155,22 @@ export class ChatGptBrowserWorker {
         }).filter(source => source.trim());
         return sources.length > 0 && sources.every(source => source === sources[0]) ? sources[0] : undefined;
       };
-      const mermaidFiberEvidence = (occurrence: HTMLElement): { source?: string; blockIndex?: number } => {
+      const mermaidFiberEvidence = (hosts: HTMLElement[]): { source?: string; blockIndex?: number } => {
         // Inspect only the owning preview's current fibers. Never traverse siblings,
         // alternate fibers or the conversation's parent data structures.
         type Fiber = { memoizedProps?: Record<string, unknown>; return?: Fiber };
         const sources = new Set<string>();
         const indices = new Set<number>();
-        for (const host of [occurrence, ...Array.from(occurrence.querySelectorAll<HTMLElement>(`${mermaidPreviewSelector}, ${mermaidCodeSelector}`))]) {
+        const visited = new Set<Fiber>();
+        for (const host of hosts) {
           const key = Object.getOwnPropertyNames(host).find(name => name.startsWith("__reactFiber$"));
           if (!key) continue;
           let fiber: Fiber | undefined = (host as unknown as Record<string, Fiber>)[key];
           for (let depth = 0; fiber && depth < 8; depth++, fiber = fiber.return) {
+            // Shared ancestors may appear in several hosts' eight-level windows.
+            // Inspect their props once, but continue each bounded ancestor walk.
+            if (visited.has(fiber)) continue;
+            visited.add(fiber);
             const props = fiber.memoizedProps;
             if (!props || typeof props !== "object") continue;
             if (props.language !== "mermaid" && props.lang !== "mermaid") continue;
@@ -4200,8 +4205,9 @@ export class ChatGptBrowserWorker {
         // An empty preview remains a positional boundary until its source is recovered.
         originals.forEach((original, index) => {
           const copy = copies[index]!;
-          const domSource = mermaidDomSource(original);
-          const fiber = mermaidFiberEvidence(original);
+          const descendants = Array.from(original.querySelectorAll<HTMLElement>(mermaidEvidenceSelector));
+          const domSource = mermaidDomSource(descendants);
+          const fiber = mermaidFiberEvidence([original, ...descendants]);
           const source = domSource ?? fiber.source;
           if (mermaidScope !== undefined && fiber.blockIndex !== undefined) {
             copy.setAttribute("data-codex-mermaid-position", JSON.stringify([mermaidScope, fiber.blockIndex]));
@@ -4489,8 +4495,8 @@ export class ChatGptBrowserWorker {
       // children are flattened. Carry its boundary onto the first existing
       // segment, without changing the source node, tag or range of that segment.
       const projectSegment = (element: HTMLElement, rootReference?: HTMLElement) => {
-        const diagrams = [element, ...Array.from(element.querySelectorAll('[data-codex-mermaid-occurrence]'))]
-          .filter(candidate => candidate.hasAttribute("data-codex-mermaid-occurrence"));
+        const diagrams = Array.from(element.querySelectorAll('[data-codex-mermaid-occurrence]'));
+        if (element.hasAttribute("data-codex-mermaid-occurrence")) diagrams.unshift(element);
         const mermaid = diagrams.length ? {
           mermaidCount: diagrams.length,
           mermaidPosition: diagrams.length === 1 ? diagrams[0]!.getAttribute("data-codex-mermaid-position") ?? undefined : undefined,
@@ -4555,9 +4561,13 @@ export class ChatGptBrowserWorker {
         const scopes = renderedRoots.map(root => renderedRoots.length === 1 ? "single-answer"
           : root.closest("[data-content-search-unit-key]")?.getAttribute("data-content-search-unit-key")
             ?? root.closest("[data-chatgpt-selection-message-id]")?.getAttribute("data-chatgpt-selection-message-id") ?? undefined);
+        const scopeCounts = new Map<string, number>();
+        for (const scope of scopes) {
+          if (scope !== undefined) scopeCounts.set(scope, (scopeCounts.get(scope) ?? 0) + 1);
+        }
         answerContentRoots = renderedRoots.map((root, index) => chatGptMarkdownContent(
           root, rememberClone, reference => unresolvedReferences.add(reference), anchor => anchorEvidence.has(anchor),
-          scopes[index] !== undefined && scopes.filter(scope => scope === scopes[index]).length === 1 ? scopes[index] : undefined,
+          scopes[index] !== undefined && scopeCounts.get(scopes[index]!) === 1 ? scopes[index] : undefined,
         ));
       } catch (error) {
         // Carry extraction failures as data: Playwright does not preserve custom
