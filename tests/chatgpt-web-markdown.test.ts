@@ -149,6 +149,16 @@ test("does not nest a generated file link inside an existing link", () => {
   )).toBe("Open [`src/example.ts`](https://example.com/source).");
 });
 
+test("preserves ChatGPT's marked inline-code spans using ordinary code semantics", () => {
+  const span = (text: string) => `<span data-markdown-copy="inline-code">${text}</span>`;
+  expect(chatGptHtmlToMarkdown(`<p>Use ${span("&lt;img&gt;")}, ${span("&lt;svg&gt;")}, ${span("src")}, ${span("a`b")}, ${span("[[literal]]")}.</p>`))
+    .toBe("Use `<img>`, `<svg>`, `src`, ``a`b``, `[[literal]]`.");
+  expect(chatGptHtmlToMarkdown(`<p>${span("src/example.ts")} <a href="https://example.com">${span("src/example.ts")}</a></p>`))
+    .toBe("[src/example.ts](<src/example.ts>) [`src/example.ts`](https://example.com)");
+  expect(chatGptHtmlToMarkdown('<p><span>src</span></p><pre><code>src/example.ts</code></pre>'))
+    .toBe("src\n\n```\nsrc/example.ts\n```");
+});
+
 function reference(occurrence: number, label: string, href: string): ChatGptLinkTarget {
   return { occurrence, label, href, source: "verified-reference" };
 }

@@ -121,9 +121,9 @@ turndown.addRule("preserveComplexAnchorDestination", {
   },
 });
 
-function restoreVerifiedReferences(html: string, targets: readonly ChatGptLinkTarget[]): string | HTMLElement {
+function restoreVerifiedReferences(html: string | HTMLElement, targets: readonly ChatGptLinkTarget[]): string | HTMLElement {
   if (!targets.some(target => target.source === "verified-reference")) return html;
-  const root = detachedMarkdownRoot(html);
+  const root = typeof html === "string" ? detachedMarkdownRoot(html) : html;
   const markers = Array.from(root.querySelectorAll<HTMLElement>("[data-codex-link-occurrence]"));
   // The occurrence must be both unique and in its original segment-local order.
   const markerCounts = new Map<string, number>();
@@ -332,8 +332,23 @@ function linkObsidianWikiLinks(markdown: string): string {
 
 export function chatGptHtmlToMarkdown(html: string, linkTargets: readonly ChatGptLinkTarget[] = []): string {
   if (!html.trim()) return "";
-  const restored = restoreVerifiedReferences(html, linkTargets);
+  const restored = restoreVerifiedReferences(normalizeInlineCode(html), linkTargets);
   return linkObsidianWikiLinks(turndown.turndown(preserveLinkLabelLiterals(preserveKatexSource(restored)))).trim();
+}
+
+function normalizeInlineCode(html: string): string | HTMLElement {
+  if (!html.includes("data-markdown-copy")) return html;
+  const root = detachedMarkdownRoot(html);
+  // ChatGPT may render inline code as a marked span rather than a CODE element.
+  // Restore its semantics before reference, link-label and Markdown conversion.
+  for (const span of Array.from(root.querySelectorAll('span[data-markdown-copy="inline-code"]'))) {
+    if (span.closest("pre, code, .katex")) continue;
+    const code = root.ownerDocument.createElement("code");
+    for (const attribute of Array.from(span.attributes)) code.setAttribute(attribute.name, attribute.value);
+    while (span.firstChild) code.appendChild(span.firstChild);
+    span.replaceWith(code);
+  }
+  return root;
 }
 
 export interface ChatGptLinkTarget {
