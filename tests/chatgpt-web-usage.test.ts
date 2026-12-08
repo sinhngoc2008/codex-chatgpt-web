@@ -6,7 +6,7 @@ import { assertChatGptWebMultipartInputWithinLimits, checkChatGptWebTransport, r
 import { estimateTokens } from "../src/lib/token-estimate";
 import { resolveChatGptWebModelMode } from "../src/adapters/chatgpt-web/model";
 import type { CodexParsedRequest } from "../src/types";
-import { resolveChatGptWebMessageTokenBudget, resolveChatGptWebStagingTokenBudget } from "../src/chatgpt-web-models";
+import { CHATGPT_WEB_BACKEND_MODEL, CHATGPT_WEB_LUNA_BACKEND_MODEL, resolveChatGptWebMessageTokenBudget, resolveChatGptWebMultipartContextWindow, resolveChatGptWebStagingTokenBudget } from "../src/chatgpt-web-models";
 import { parseRequest } from "../src/responses/parser";
 
 const capabilities = { localToolsEnabled: false, solAvailable: true, extraHighAvailable: true, proAvailable: true };
@@ -271,18 +271,62 @@ test("Bigger Context refuses an oversized ordinary GPT-6 Plus transcript before 
     .toBe(estimateCompiledChatGptWebInputTokens(compact, parsed.modelId, id));
 }, 30_000);
 
-test("the selected multipart transaction ID counts toward the GPT-6 Plus ceiling", () => {
+test.each(["6", "6.2"] as const)("the selected multipart transaction ID counts toward the GPT-%s Plus ceiling", family => {
   const caps = { ...capabilities, proAvailable: false, extraHighAvailable: false };
   const parsed = request("");
-  parsed._chatgptModelFamily = "6";
-  parsed.context.messages = [28_000, 28_000, 28_000, 26_255].map((words, timestamp) =>
-    ({ role: "user", timestamp, content: "test ".repeat(words) }));
+  parsed._chatgptModelFamily = family;
+  const mode = resolveChatGptWebModelMode(parsed.modelId, parsed.options.reasoning, caps);
+  const ceiling = resolveChatGptWebMultipartContextWindow(CHATGPT_WEB_BACKEND_MODEL, mode.effort, caps, 2, family);
+  const sixPartCeiling = resolveChatGptWebMultipartContextWindow(CHATGPT_WEB_BACKEND_MODEL, mode.effort, caps, 6, family);
+  const wordsPerRecord = Math.floor(ceiling / 4);
+  parsed.context.messages = Array.from({ length: 4 }, (_, timestamp) =>
+    ({ role: "user", timestamp, content: "test ".repeat(wordsPerRecord) }));
   const id = "ctx_b6088f32f1ca497eb6b50dfcab1abaca";
-  const candidate = compileChatGptWebPrompt(parsed, caps, undefined, { experimentalMultipartParts: 2, multipartTransactionId: id });
-  expect(estimateCompiledChatGptWebInputTokens(candidate, parsed.modelId)).toBeLessThan(120_000);
-  expect(estimateCompiledChatGptWebInputTokens(candidate, parsed.modelId, id)).toBeGreaterThanOrEqual(120_000);
-  expect(() => compileBiggerContextPrompt(parsed, caps, undefined, { multipartTransactionId: id })).toThrow("120,000-token six-part ceiling");
+  const options = { experimentalMultipartParts: 2 as const, multipartTransactionId: id };
+  // Calibrate against the complete serialized transport, including platform reserve and
+  // protocol instructions. A fixed word count becomes stale when the prompt changes.
+  let finalWords = wordsPerRecord;
+  let candidate = compileChatGptWebPrompt(parsed, caps, undefined, options);
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const estimated = estimateCompiledChatGptWebInputTokens(candidate, parsed.modelId);
+    const actual = estimateCompiledChatGptWebInputTokens(candidate, parsed.modelId, id);
+    if (estimated < ceiling && actual >= ceiling) break;
+    finalWords += ceiling - 1 - estimated;
+    parsed.context.messages.at(-1)!.content = "test ".repeat(finalWords);
+    candidate = compileChatGptWebPrompt(parsed, caps, undefined, options);
+  }
+  expect(candidate.multipart?.parts).toHaveLength(2);
+  expect(estimateCompiledChatGptWebInputTokens(candidate, parsed.modelId)).toBeLessThan(ceiling);
+  expect(estimateCompiledChatGptWebInputTokens(candidate, parsed.modelId, id)).toBeGreaterThanOrEqual(ceiling);
+  expect(() => checkChatGptWebTransport(candidate, parsed.modelId, mode, caps, family)).not.toThrow();
+  expect(() => checkChatGptWebTransport(candidate, parsed.modelId, mode, caps, family, id))
+    .toThrow(`${ceiling.toLocaleString("en-US")}-token two-part ceiling`);
+  expect(() => compileBiggerContextPrompt(parsed, caps, undefined, { multipartTransactionId: id }))
+    .toThrow(`${sixPartCeiling.toLocaleString("en-US")}-token six-part ceiling`);
 }, 30_000);
+
+test.each([
+  { model: CHATGPT_WEB_BACKEND_MODEL, family: "6", effort: "high", pro: false },
+  { model: CHATGPT_WEB_BACKEND_MODEL, family: "6.2", effort: "medium", pro: false },
+  { model: CHATGPT_WEB_BACKEND_MODEL, family: "6", effort: "max", pro: true },
+  { model: CHATGPT_WEB_BACKEND_MODEL, family: "6.2", effort: "xhigh", pro: true },
+  { model: CHATGPT_WEB_BACKEND_MODEL, family: "5.6", effort: "high", pro: false },
+  { model: CHATGPT_WEB_BACKEND_MODEL, family: "5.6", effort: "high", pro: true },
+  { model: CHATGPT_WEB_LUNA_BACKEND_MODEL, family: undefined, effort: "low", pro: false },
+] as const)("multipart preflight enforces the resolved exclusive token ceiling: %j", scenario => {
+  const caps = { ...capabilities, proAvailable: scenario.pro, extraHighAvailable: scenario.pro,
+    solAvailable: scenario.model !== CHATGPT_WEB_LUNA_BACKEND_MODEL };
+  for (const parts of [2, 6]) {
+    const ceiling = resolveChatGptWebMultipartContextWindow(scenario.model, scenario.effort, caps, parts, scenario.family);
+    const preflight = (tokens: number) => assertChatGptWebMultipartInputWithinLimits(
+      tokens, 100, scenario.model, scenario.effort, caps, 500, parts, undefined, scenario.family,
+    );
+    expect(() => preflight(ceiling - 1)).not.toThrow();
+    for (const tokens of [ceiling, ceiling + 1]) {
+      expect(() => preflight(tokens)).toThrow(`${ceiling.toLocaleString("en-US")}-token`);
+    }
+  }
+});
 
 test("Pro compaction keeps all records across smaller uploads when two parts need Pro for staging (#1020)", () => {
   for (const [family, effort] of [["6", "max"], ["6.2", "high"]] as const) {
