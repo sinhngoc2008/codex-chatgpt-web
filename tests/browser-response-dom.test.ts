@@ -93,6 +93,113 @@ const followupFixture = (root = 'data-markdown-text-style="assistant-message"') 
 <div><span>Clarify the result</span><span>Shorten the report</span></div>
 </div></div></div></div><button data-testid="copy-turn-action-button" aria-label="Copy"></button></section>`;
 
+test("Mermaid copy metadata recovers loading shells in place before and after remount", async () => {
+  const first = "flowchart TD\n    A --> B";
+  const second = "sequenceDiagram\n    A->>B: Hello";
+  const fence = (source: string) => `\`\`\`mermaid\n${source}\n\`\`\``;
+  const shell = (id: string, source: string) => `<div id="${id}" data-markdown-copy="code-block" data-markdown-copy-text="${fence(source).replaceAll(">", "&gt;")}"><div data-loading-indicator role="status" aria-label="Loading Mermaid diagram"></div></div>`;
+  const frames = await snapshots(`<section id="turn"><div class="markdown"><p>Start.</p>${shell("one", first)}<pre data-markdown-copy="code-block" data-markdown-copy-text="\`\`\`python\nprint(1)\n\`\`\`"><code class="language-python">print(1)</code></pre><p>Between.</p>${shell("two", second)}<p>End.</p></div></section>`, [doc => {
+    const one = doc.getElementById("one")!;
+    one.outerHTML = one.outerHTML;
+    doc.getElementById("two")!.innerHTML = '<div data-chatgpt-mermaid-preview><svg></svg></div>';
+  }]);
+  const buffer = new ChatGptMarkdownBuffer(undefined, 0);
+  for (const [index, frame] of frames.entries()) {
+    expect(frame.markdownSegments.filter(segment => segment.mermaidCount)).toHaveLength(2);
+    expect(frame.pendingMermaid).toBeFalse();
+    buffer.observe(frame.markdownSegments, index);
+  }
+  const copied = `Start.\n\n${fence(first)}\n\n\`\`\`python\nprint(1)\n\`\`\`\n\nBetween.\n\n${fence(second)}\n\nEnd.`;
+  // An unindexed remount has no stable position identity until Copy confirms it.
+  expect(buffer.needsMermaidRecovery).toBeTrue();
+  expect(buffer.recoverMarkdownFromCopy(copied.replace(first, "flowchart LR\nX-->Y"))).toBeUndefined();
+  expect(buffer.recoverMarkdownFromCopy(copied)).toBeDefined();
+  expect(buffer.finish().markdown).toBe(copied);
+});
+
+test("Nested code-block wrapper preserves independent Mermaid metadata even with identical sources", async () => {
+  const fence = "```mermaid\nflowchart TD\nA-->B\n```";
+  const shell = `<div data-markdown-copy="code-block" data-markdown-copy-text="${fence.replaceAll(">", "&gt;")}"><div data-chatgpt-mermaid-preview><pre><code class="language-mermaid">flowchart TD\nA--&gt;B</code></pre></div></div>`;
+  const frame = await snapshot(`<section id="turn"><div class="markdown"><p>Start.</p><div data-markdown-copy="code-block"><div data-markdown-copy="code-block">${shell}</div><div data-markdown-copy="code-block">${shell}</div></div><p>End.</p></div></section>`);
+  expect(frame.markdownSegments.filter(segment => segment.mermaidCount)).toHaveLength(2);
+  expect(frame.pendingMermaid).toBeFalse();
+  const buffer = new ChatGptMarkdownBuffer(undefined, 0);
+  buffer.observe(frame.markdownSegments, 0);
+  const copied = `Start.\n\n${fence}\n\n${fence}\n\nEnd.`;
+  expect(buffer.recoverMarkdownFromCopy(copied)).toBeDefined();
+  expect(buffer.finish().markdown).toBe(copied);
+});
+
+test("Copy recovery accepts a standalone Mermaid inside a ranged wrapper", async () => {
+  const frame = await snapshot(`<section id="turn"><div class="markdown"><p>Start.</p><div data-start="8" data-end="40"><div><div data-chatgpt-mermaid-preview></div></div></div><p>End.</p></div></section>`);
+  const buffer = new ChatGptMarkdownBuffer(undefined, 0);
+  buffer.observe(frame.markdownSegments, 0);
+  const copied = "Start.\n\n```mermaid\nflowchart TD\nA-->B\n```\n\nEnd.";
+  expect(frame.markdownSegments[1]).toMatchObject({sourceStart: 8, sourceEnd: 40});
+  expect(buffer.recoverMarkdownFromCopy(copied)).toBeDefined();
+  expect(buffer.finish().markdown).toBe(copied);
+});
+
+test("Copy recovery keeps two independent diagrams within a shared source range", async () => {
+  const frame = await snapshot(`<section id="turn"><div class="markdown"><p>Start.</p><div data-start="8" data-end="80"><div data-chatgpt-mermaid-preview></div><div><div data-chatgpt-mermaid-preview></div></div></div><p>End.</p></div></section>`);
+  const buffer = new ChatGptMarkdownBuffer(undefined, 0);
+  buffer.observe(frame.markdownSegments, 0);
+  const copied = "Start.\n\n```mermaid\nflowchart TD\nA-->B\n```\n\n```mermaid\nflowchart LR\nC-->D\n```\n\nEnd.";
+  expect(frame.markdownSegments.filter(segment => segment.mermaidCount)).toHaveLength(2);
+  expect(buffer.recoverMarkdownFromCopy(copied)).toBeDefined();
+  expect(buffer.finish().markdown).toBe(copied);
+});
+
+test("Copy recovery retains two independent Mermaid diagrams inside nested wrappers", async () => {
+  const first = "```mermaid\nflowchart TD\nA-->B\n```";
+  const second = "```mermaid\nsequenceDiagram\nA->>B: Hello\n```";
+  const frame = await snapshot(`<section id="turn"><div class="markdown"><p>Start.</p><div><div><div data-chatgpt-mermaid-preview></div></div><div><div data-chatgpt-mermaid-preview></div></div></div><p>End.</p></div></section>`);
+  const buffer = new ChatGptMarkdownBuffer(undefined, 0);
+  buffer.observe(frame.markdownSegments, 0);
+  expect(buffer.needsMermaidRecovery).toBeTrue();
+  const copied = `Start.\n\n${first}\n\n${second}\n\nEnd.`;
+  expect(buffer.recoverMarkdownFromCopy(copied)).toBeDefined();
+  expect(buffer.finish().markdown).toBe(copied);
+});
+
+test("Nested Mermaid wrapper preserves intervening prose and ordinary code during Copy recovery", async () => {
+  const frame = await snapshot(`<section id="turn"><div class="markdown"><p>Start.</p><div><div data-chatgpt-mermaid-preview></div><p>Between.</p><pre><code class="language-python">print(1)</code></pre><div><div data-chatgpt-mermaid-preview></div></div></div><p>End.</p></div></section>`);
+  const copied = "Start.\n\n```mermaid\nflowchart TD\nA-->B\n```\n\nBetween.\n\n```python\nprint(1)\n```\n\n```mermaid\nflowchart LR\nC-->D\n```\n\nEnd.";
+  const buffer = new ChatGptMarkdownBuffer(undefined, 0);
+  buffer.observe(frame.markdownSegments, 0);
+  expect(buffer.recoverMarkdownFromCopy(copied.replace("Between.", "Wrong."))).toBeUndefined();
+  expect(buffer.recoverMarkdownFromCopy(copied)).toBeDefined();
+  expect(buffer.finish().markdown).toBe(copied);
+});
+
+test("Incomplete Mermaid copy metadata holds the occurrence until the closing fence arrives", async () => {
+  const [before, after] = await snapshots('<section id="turn"><div class="markdown"><p>Start.</p><div id="diagram" data-markdown-copy="code-block" data-markdown-copy-text="```mermaid\nflowchart TD\nA--&gt;B"><div aria-label="Loading Mermaid diagram"></div></div><p>End.</p></div></section>', [doc => {
+    doc.getElementById("diagram")!.setAttribute("data-markdown-copy-text", "```mermaid\r\nflowchart TD\r\nA-->B\r\n```");
+  }]);
+  const buffer = new ChatGptMarkdownBuffer(undefined, 0);
+  expect(before!.pendingMermaid).toBeTrue();
+  expect(buffer.observe(before!.markdownSegments, 0)).toBe("Start.");
+  expect(after!.pendingMermaid).toBeFalse();
+  buffer.observe(after!.markdownSegments, 1);
+  expect(buffer.finish().markdown).toBe("Start.\n\n```mermaid\nflowchart TD\nA-->B\n```\n\nEnd.");
+});
+
+test("Windows and Linux file reference metadata preserves links during Mermaid Copy recovery", async () => {
+  const reference = (href: string, copy: string, label: string) => `<span data-file-reference="true" data-markdown-copy-text="${copy}" data-prompt-link-href="${href}" data-prompt-link-label="${label}" role="button"><span>${label}</span></span>`;
+  const windows = reference("D:/CodingAgents/project/plan.md", String.raw`D:\CodingAgents\project\plan.md`, "Plan");
+  const linux = reference("/repo/project/resume.md", "/repo/project/resume.md", "Checkpoint");
+  const observed = await snapshot(`<section id="turn"><div class="markdown"><p>Start.</p><div data-chatgpt-mermaid-preview></div><p>${windows} and ${linux}.</p></div></section>`);
+  const copied = "Start.\n\n```mermaid\nflowchart TD\nA-->B\n```\n\n[Plan](D:/CodingAgents/project/plan.md) and [Checkpoint](/repo/project/resume.md).";
+  const buffer = new ChatGptMarkdownBuffer(undefined, 0);
+  buffer.observe(observed.markdownSegments, 0);
+  expect(buffer.recoverMarkdownFromCopy(copied.replace("project/plan.md", "other/plan.md"))).toBeUndefined();
+  expect(buffer.recoverMarkdownFromCopy(copied)).toBeDefined();
+  expect(buffer.finish().markdown).toBe(copied);
+
+  const invalid = await snapshot(`<section id="turn"><div class="markdown"><p>${reference("/repo/project/plan.md", String.raw`/repo\project\plan.md`, "Linux")}</p><p>${reference("D:/repo/plan.md", String.raw`E:\repo\plan.md`, "Drive")}</p><p>${reference("D:/repo/plan.md", String.raw`D:\repo\other.md`, "File")}</p></div></section>`);
+  expect(invalid.markdownSegments.flatMap(segment => segment.linkTargets ?? [])).toEqual([]);
+});
+
 test("Mermaid previews preserve independent occurrences and recover associated React source", async () => {
   const source = "flowchart TD\n  A --> B";
   const [unresolved, recovered] = await snapshots(`<section id="turn"><div class="markdown">

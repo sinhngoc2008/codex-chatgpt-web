@@ -4139,14 +4139,45 @@ export class ChatGptBrowserWorker {
       const mermaidCodeSelector = 'code.language-mermaid, .cm-content[data-language="mermaid"]';
       const mermaidEvidenceSelector = `${mermaidPreviewSelector}, ${mermaidCodeSelector}`;
       const mermaidContainerSelector = `${mermaidPreviewSelector}, pre, [data-markdown-copy="code-block"]`;
-      const mermaidOccurrences = (markdownRoot: HTMLElement): HTMLElement[] => [
-        ...(markdownRoot.matches(mermaidContainerSelector) ? [markdownRoot] : []),
-        ...Array.from(markdownRoot.querySelectorAll<HTMLElement>(mermaidContainerSelector)),
-      ].filter(candidate => {
-        const ancestor = candidate.parentElement?.closest(mermaidContainerSelector);
-        return !(ancestor && markdownRoot.contains(ancestor))
-          && (candidate.matches(mermaidPreviewSelector) || candidate.querySelector(mermaidEvidenceSelector));
-      });
+      const mermaidCopyMetadata = (container: HTMLElement, includeDescendants = true): { source?: string }[] => {
+        const selector = '[data-markdown-copy="code-block"][data-markdown-copy-text]';
+        const hosts = [...(container.matches(selector) ? [container] : []), ...(includeDescendants ? container.querySelectorAll<HTMLElement>(selector) : [])];
+        return hosts.flatMap(host => {
+          const lines = host.getAttribute("data-markdown-copy-text")!.replace(/\r\n?/g, "\n").split("\n");
+          const opening = lines[0]?.match(/^ {0,3}(`{3,}|~{3,})[ \t]*mermaid[ \t]*$/i);
+          if (!opening) return [];
+          const fence = opening[1]!;
+          const closing = new RegExp(`^ {0,3}${fence[0]}{${fence.length},}[ \\t]*$`);
+          const end = lines.findIndex((line, index) => index > 0 && closing.test(line));
+          if (end < 0 || lines.slice(end + 1).some(line => line.trim())) return [{}];
+          const source = lines.slice(1, end).join("\n");
+          return [source.trim() ? { source } : {}];
+        });
+      };
+      const mermaidOccurrences = (markdownRoot: HTMLElement, onGroup?: (group: HTMLElement) => void): HTMLElement[] => {
+        const hasEvidence = (candidate: HTMLElement) => candidate.matches(mermaidPreviewSelector)
+          || candidate.querySelector(mermaidEvidenceSelector) || mermaidCopyMetadata(candidate).length > 0;
+        const split = (candidate: HTMLElement): HTMLElement[] => {
+          // A preview or its own fenced metadata identifies one logical code block.
+          // A surrounding copy container can instead group several independent blocks.
+          if (candidate.matches(mermaidPreviewSelector) || mermaidCopyMetadata(candidate, false).length) return [candidate];
+          const owners = Array.from(candidate.querySelectorAll<HTMLElement>(mermaidContainerSelector))
+            .filter(node => node.matches(mermaidPreviewSelector) || mermaidCopyMetadata(node, false).length);
+          const independent = owners.filter(node => !owners.some(owner => owner !== node && owner.contains(node)));
+          if (independent.length < 2) return [candidate];
+          onGroup?.(candidate);
+          return Array.from(candidate.querySelectorAll<HTMLElement>(mermaidContainerSelector))
+            .filter(node => node.parentElement?.closest(mermaidContainerSelector) === candidate && hasEvidence(node))
+            .flatMap(split);
+        };
+        return [
+          ...(markdownRoot.matches(mermaidContainerSelector) ? [markdownRoot] : []),
+          ...Array.from(markdownRoot.querySelectorAll<HTMLElement>(mermaidContainerSelector)),
+        ].filter(candidate => {
+          const ancestor = candidate.parentElement?.closest(mermaidContainerSelector);
+          return !(ancestor && markdownRoot.contains(ancestor)) && hasEvidence(candidate);
+        }).flatMap(split);
+      };
       const mermaidDomSource = (descendants: HTMLElement[]): string | undefined => {
         const sources = descendants.filter(node => node.matches(mermaidCodeSelector)).map(node => {
           if (node.tagName === "CODE") return node.textContent ?? "";
@@ -4196,8 +4227,11 @@ export class ChatGptBrowserWorker {
       ): HTMLElement => {
         const content = markdownRoot.cloneNode(true) as HTMLElement;
         const originals = mermaidOccurrences(markdownRoot);
-        const copies = mermaidOccurrences(content);
+        const groups: HTMLElement[] = [];
+        const copies = mermaidOccurrences(content, group => groups.push(group));
         onClone?.(markdownRoot, content);
+        // Do not let ordinary code-block normalization collapse a grouped wrapper.
+        for (const group of groups) group.removeAttribute("data-markdown-copy");
         for (const candidate of [content, ...Array.from(content.querySelectorAll('[data-codex-mermaid-occurrence], [data-codex-mermaid-position]'))]) {
           candidate.removeAttribute("data-codex-mermaid-occurrence");
           candidate.removeAttribute("data-codex-mermaid-position");
@@ -4207,7 +4241,12 @@ export class ChatGptBrowserWorker {
         originals.forEach((original, index) => {
           const copy = copies[index]!;
           const descendants = Array.from(original.querySelectorAll<HTMLElement>(mermaidEvidenceSelector));
-          const domSource = mermaidDomSource(descendants);
+          // A loading Mermaid shell can expose the original fenced Markdown only
+          // through its code block's copy metadata, before the preview mounts.
+          const metadata = mermaidCopyMetadata(original);
+          const metadataSource = metadata.length && metadata[0]?.source !== undefined
+            && metadata.every(entry => entry.source === metadata[0]!.source) ? metadata[0]!.source : undefined;
+          const domSource = mermaidDomSource(descendants) ?? metadataSource;
           const fiber = mermaidFiberEvidence([original, ...descendants]);
           const source = domSource ?? fiber.source;
           if (mermaidScope !== undefined && fiber.blockIndex !== undefined) {
@@ -4441,8 +4480,15 @@ export class ChatGptBrowserWorker {
               // ChatGPT renders original local Markdown links as inline mentions.
               // Require agreement between the original destination and copy metadata.
               const href = candidate.getAttribute("data-prompt-link-href");
+              const copyText = candidate.getAttribute("data-markdown-copy-text");
               const label = candidate.getAttribute("data-prompt-link-label");
-              if (href && href === candidate.getAttribute("data-markdown-copy-text")
+              // Windows mentions use native separators even when the original
+              // Markdown link uses forward slashes. POSIX backslashes are literal.
+              const windowsPath = /^[a-z]:[\\/]/i;
+              const matchingPath = href === copyText || (href && copyText
+                && windowsPath.test(href) && windowsPath.test(copyText)
+                && href.replaceAll("\\", "/") === copyText.replaceAll("\\", "/"));
+              if (href && matchingPath
                 && href === href.trim() && !/[\u0000-\u001f\u007f<>]/.test(href)
                 && (/^\/[^/]/.test(href) || /^[a-z]:[\\/]/i.test(href))
                 && label && label === candidate.textContent?.trim()) {
@@ -4534,6 +4580,17 @@ export class ChatGptBrowserWorker {
       const appendBlockSegment = (child: HTMLElement, rootReference?: HTMLElement) => {
         const tag = child.tagName.toLowerCase();
         const childRange = sourceRange(child);
+        // A renderer wrapper may contain several separate diagrams, with ordinary
+        // Markdown blocks between them. Preserve each owned block as its own segment
+        // so Copy Response can verify its source and position independently.
+        if (tag === "div" && (!childRange || child.querySelectorAll('[data-codex-mermaid-occurrence]').length > 1)
+          && !child.matches(`${literalCodeSelector}, ${referenceSelector}, [data-codex-mermaid-occurrence]`)
+          && child.querySelector('[data-codex-mermaid-occurrence]')
+          && Array.from(child.childNodes).every(node => node instanceof HTMLElement
+            ? blockMarkdownTags.has(node.tagName.toLowerCase()) : !node.textContent?.trim())) {
+          Array.from(child.children).forEach((block, index) => appendBlockSegment(block as HTMLElement, index === 0 ? rootReference : undefined));
+          return;
+        }
         const listItems = tag === "ol" || tag === "ul"
           ? [...child.children].filter(candidate => candidate.tagName === "LI") as HTMLElement[]
           : [];

@@ -502,8 +502,18 @@ export function recoverChatGptMermaidFromCopy(
     if (segment.mermaidCount || segment.imageLabels?.length) {
       const root = detachedMarkdownRoot(segment.html);
       const occurrences = root.querySelectorAll('[data-codex-mermaid-occurrence], [data-codex-image-label]');
-      // Copy recovery needs a proven standalone block boundary.
-      if (occurrences.length !== 1 || occurrences[0] !== root.firstElementChild || root.children.length !== 1) return undefined;
+      // A standalone Mermaid may be wrapped in transparent DIVs that retain
+      // the original source range. Verify the entire chain has no other content.
+      if (occurrences.length !== 1) return undefined;
+      let boundary: Element = root;
+      while (boundary.firstElementChild !== occurrences[0] && segment.mermaidCount === 1
+        && boundary.children.length === 1 && boundary.firstElementChild?.tagName === "DIV"
+        && !boundary.firstElementChild.matches('[data-chatgpt-copy-reference], [data-markdown-copy="rich-block"]')
+        && Array.from(boundary.childNodes).every(node => node === boundary.firstElementChild || !node.textContent?.trim())) {
+        boundary = boundary.firstElementChild;
+      }
+      if (occurrences[0] !== boundary.firstElementChild || boundary.children.length !== 1
+        || Array.from(boundary.childNodes).some(node => node !== occurrences[0] && node.textContent?.trim())) return undefined;
       const occurrence = occurrences[0]!;
       const group = observed.get(projected.length) ?? [];
       if (segment.imageLabels?.length) {
