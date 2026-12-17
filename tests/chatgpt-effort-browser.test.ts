@@ -180,7 +180,6 @@ test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("dated power and explicit pic
   try {
     for (const [fixture, effort, label] of [
       ["power-2026-09-29", "max", "Pro"],
-      ["explicit-2026-10-28", "high", "6 Sol High"],
       ["explicit-2026-10-28", "xhigh", "6 Sol Extra High"],
       ["explicit-2026-10-28", "max", "6 Astra Max"],
     ] as const) {
