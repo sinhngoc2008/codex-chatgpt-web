@@ -38,6 +38,7 @@ const NAMED_GPT6_ROWS = { sol: /^GPT[-\s]?6\s+Sol$/i, astra: /^GPT[-\s]?6\s+Astr
 // Prefer explicit version rows before falling back to Latest so Latest and 6 never collide.
 const EXPLICIT_GPT6_ROW = /^(?:GPT[-\s]?)?6(?:\s+Astra)?(?:\s+Pro)?$/i;
 const EXPLICIT_GPT62_ROW = /^(?:GPT[-\s]?)?6\.2(?:\s+Sol)?$/i;
+const NUMBERED_MODEL_ROWS = { "6": /^(?:GPT[-\s]?)?6$/i, "6.2": /^(?:GPT[-\s]?)?6\.2$/i };
 // 2026-10-08 (388fca5), localized in 6.1.13: one row controls the latest family.
 // A match here is only a UI target. The caller still verifies version/name/effort.
 const LATEST_ROW = /^(?:Latest|最新|최신)$/i;
@@ -59,8 +60,17 @@ const gpt56PlainNoticeRow = `[role="menuitemradio"]${noExplicitName}:has(`
   + ':text-is("GPT-5.6") + span:last-child)';
 
 export async function chatGptModelOption(menu: Locator, requested: {
-  version: "5.6" | "6" | "6.2"; name: "sol" | "astra";
+  version: "5.6" | "6" | "6.2"; name: "sol" | "astra"; numberedOnly?: boolean;
 }): Promise<Locator> {
+  // The updated picker lists the numbered model beside separately named Sol and Astra models.
+  if (requested.version !== "5.6" && requested.numberedOnly) {
+    const numbered = menu.getByRole("menuitemradio", {
+      name: NUMBERED_MODEL_ROWS[requested.version], exact: true, includeHidden: true,
+    });
+    if (await numbered.count() > 0 || await chatGptOlderModelSubmenuTrigger(menu).count() > 0) return numbered;
+    // Older layouts used Latest for these routes. The slider still has to verify the version.
+    return menu.getByRole("menuitemradio", { name: LATEST_ROW, exact: true, includeHidden: true });
+  }
   if (requested.version === "6.2") {
     const explicit = menu.getByRole("menuitemradio", {
       name: EXPLICIT_GPT62_ROW, exact: true, includeHidden: true,
@@ -93,27 +103,38 @@ export async function chatGptModelOption(menu: Locator, requested: {
   return await plain.count() > 0 ? plain : sol;
 }
 
-/**
- * #1035 (reported 2026-12-03, macOS): the advanced list can nest older families under a
- * collapsed "Older models" row whose expanded state is not remembered. Expand only a
- * single collapsed row of the active advanced list; never select a model here.
- */
-export async function expandChatGptOlderModelRows(menu: Locator): Promise<boolean> {
+const MODEL_GROUP_TRIGGER = '[role="menuitem"][aria-expanded]:not([data-model-picker-view-toggle], [data-reasoning-slider])';
+
+export function chatGptOlderModelSubmenuTrigger(menu: Locator): Locator {
+  return menu.locator(`[data-model-picker-view] ${MODEL_GROUP_TRIGGER}[aria-haspopup="menu"][id]`);
+}
+
+/** Older models may expand inline (#1035) or open an ARIA-owned Radix submenu. */
+export async function expandChatGptOlderModelRows(menu: Locator): Promise<Locator | undefined> {
   const advanced = menu.locator(':scope[data-model-picker-view="advanced"], [data-model-picker-view="advanced"]');
-  if (await advanced.count() !== 1) return false;
+  if (await advanced.count() !== 1) return undefined;
   const collapsed = advanced.locator(
-    '[role="menuitem"][aria-expanded="false"]:not([data-model-picker-view-toggle], [data-reasoning-slider])'
+    MODEL_GROUP_TRIGGER + '[aria-expanded="false"]'
     + ':not([inert] *, [aria-hidden="true"] *)',
   ).filter({ visible: true });
   const count = await collapsed.count();
-  if (count === 0) return false;
+  if (count === 0) return undefined;
   if (count !== 1) throw new Error("ChatGPT model list has no unique collapsed model group");
+  if (await collapsed.getAttribute("aria-haspopup") === "menu") {
+    const triggerId = await collapsed.getAttribute("id");
+    if (!triggerId) throw new Error("ChatGPT model submenu has no ARIA owner");
+    const trigger = advanced.locator(`[id=${JSON.stringify(triggerId)}]`);
+    await trigger.click({ timeout: 5_000 });
+    const submenuId = await trigger.getAttribute("aria-controls");
+    if (!submenuId) throw new Error("ChatGPT model submenu has no ARIA owner");
+    return menu.page().locator(`[role="menu"][id=${JSON.stringify(submenuId)}][aria-labelledby~=${JSON.stringify(triggerId)}]`);
+  }
   if (await collapsed.getAttribute("data-radix-collection-item") !== null) {
     await collapsed.press("Enter", { timeout: 5_000 });
   } else {
     await collapsed.click({ timeout: 5_000 });
   }
-  return true;
+  return menu;
 }
 
 /** Open only the model list belonging to this menu; never select a model here. */

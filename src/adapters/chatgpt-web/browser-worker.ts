@@ -2232,7 +2232,7 @@ export class ChatGptBrowserWorker {
         }
         const url = page.url();
         if (!await hasConfirmedLockedInstant(activation, modelFamily)) {
-          const lockedOption = await chatGptModelOption(panel, { version: modelFamily, name: "sol" });
+          const lockedOption = await chatGptModelOption(panel, { version: modelFamily, name: "sol", numberedOnly: true });
           await lockedOption.click({ timeout: 5_000 });
         }
         if (await currentEffort.getAttribute("aria-expanded") === "true") await page.keyboard.press("Escape");

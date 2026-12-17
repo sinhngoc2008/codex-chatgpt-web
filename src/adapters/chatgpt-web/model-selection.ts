@@ -2,6 +2,7 @@ import {
   type ChatGptEffortActivation,
   chatGptModelOption,
   chatGptLockedEffortPanel,
+  chatGptOlderModelSubmenuTrigger,
   expandChatGptOlderModelRows,
   openChatGptModelRows,
   parseChatGptEffortSliderState,
@@ -20,9 +21,10 @@ function familyError(family: ChatGptWebModelFamily, cause?: unknown): ChatGptWeb
   );
 }
 
-function familyOption(menu: EffortMenu, family: ChatGptWebModelFamily, effort?: ChatGptWebAdapterEffort) {
-  return chatGptModelOption(menu.menu, {
+function familyOption(menu: EffortMenu["menu"], family: ChatGptWebModelFamily, effort?: ChatGptWebAdapterEffort) {
+  return chatGptModelOption(menu, {
     version: family, name: family === "6" && effort === "max" ? "astra" : "sol",
+    numberedOnly: effort === "low" || effort === "medium" || effort === "high",
   });
 }
 
@@ -34,7 +36,8 @@ export async function selectChatGptModelFamily(
   effort?: ChatGptWebAdapterEffort,
 ): Promise<EffortMenu> {
   try {
-    let option = await familyOption(menu, family, effort);
+    let rows = menu.menu;
+    let option = await familyOption(rows, family, effort);
     if (await option.count() > 1) throw familyError(family);
     if (await option.count() === 1 && await option.getAttribute("aria-checked") === "true") return menu;
     await openChatGptModelRows(menu.menu);
@@ -44,8 +47,11 @@ export async function selectChatGptModelFamily(
       // #1035: a collapsed "Older models" group keeps the row hidden. Expand it only after
       // the advanced list has had time to appear; the group may mount its rows on expansion.
       if (!(hidden instanceof Error) || hidden.name !== "TimeoutError") throw hidden;
-      if (await expandChatGptOlderModelRows(menu.menu)) {
-        option = await familyOption(menu, family, effort);
+      const expanded = await expandChatGptOlderModelRows(menu.menu);
+      if (expanded) {
+        rows = expanded;
+        await rows.waitFor({ state: "visible", timeout: 5_000 });
+        option = await familyOption(rows, family, effort);
         if (await option.count() > 1) throw familyError(family);
         await option.waitFor({ state: "visible", timeout: 5_000 });
       } else {
@@ -64,9 +70,12 @@ export async function selectChatGptModelFamily(
     // Escape followed by an immediate reopen races the outgoing menu's cleanup.
     // Activation reuses the open menu and verifies its owner before returning it.
     const selected = await activate();
+    // The portalled submenu unmounts on selection. The slider verifies the model
+    // and effort after the caller applies the requested effort.
+    if (rows !== menu.menu) return selected;
     const deadline = Date.now() + 1_000;
     do {
-      const current = await familyOption(selected, family, effort);
+      const current = await familyOption(selected.menu, family, effort);
       if (await current.count() > 1) throw familyError(family);
       if (await current.count() === 1 && await current.getAttribute("aria-checked") === "true") return selected;
       await new Promise(resolve => setTimeout(resolve, 50));
@@ -104,7 +113,7 @@ export async function hasConfirmedLockedInstant(
 ): Promise<boolean> {
   const panel = chatGptLockedEffortPanel(menu.menu);
   if (await panel.count() !== 1) return false;
-  const option = await chatGptModelOption(panel, { version: family, name: "sol" });
+  const option = await familyOption(panel, family, "low");
   if (await option.count() !== 1 || await option.getAttribute("aria-checked") !== "true") return false;
   const fixed = panel.locator('..').locator(
     ':scope > [inert][data-active="false"][aria-hidden="true"] [role="menuitem"][aria-disabled="true"][data-reasoning-slider]'
@@ -132,14 +141,23 @@ export async function assertChatGptModelFamily(
 ): Promise<void> {
   const deadline = Date.now() + settleMs;
   do {
-    const option = await familyOption(menu, family, effort);
-    const checked = await option.count() === 1 && await option.getAttribute("aria-checked") === "true";
+    const option = await familyOption(menu.menu, family, effort);
+    const count = await option.count();
+    const checked = count === 1 && await option.getAttribute("aria-checked") === "true";
     const state = parseChatGptEffortSliderState(
       await menu.slider.getAttribute("aria-valuemin"), await menu.slider.getAttribute("aria-valuemax"),
       await menu.slider.getAttribute("aria-valuenow"),
     );
     const descriptions = await readChatGptModelAnnouncements(menu.slider);
-    if (checked && state && state.value === state.min + effortIndex && chatGptModelFamilyMatches(descriptions, family, effort)) return;
+    if (state && state.value === state.min + effortIndex && chatGptModelFamilyMatches(descriptions, family, effort)) {
+      if (checked) return;
+      // When the selected model lives in the unmounted submenu, the main list
+      // has no checked row. The slider must still announce the exact model and effort.
+      if (count === 0 && family === "6" && effort !== "max"
+        && descriptions.every(text => !parseChatGptModelAnnouncement(text)?.name)
+        && await chatGptOlderModelSubmenuTrigger(menu.menu).count() === 1
+        && await menu.menu.getByRole("menuitemradio", { checked: true, includeHidden: true }).count() === 0) return;
+    }
     if (Date.now() >= deadline) break;
     await new Promise(resolve => setTimeout(resolve, 50));
   } while (true);

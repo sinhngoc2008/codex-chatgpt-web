@@ -1,9 +1,10 @@
 // Reproduction contributed by @alexalok in PR #730; explicit picker by @nofihq in #921.
 import { readFileSync } from "node:fs";
 import { expect, test } from "bun:test";
-import { chatGptModelOption } from "../src/chatgpt-ui/model-picker";
+import { activateChatGptEffortMenu, chatGptModelOption } from "../src/chatgpt-ui/model-picker";
 import { chromium } from "playwright-core";
 import { ChatGptBrowserWorker } from "../src/adapters/chatgpt-web/browser-worker";
+import { assertChatGptModelFamily } from "../src/adapters/chatgpt-web/model-selection";
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
 import { readChatGptUsageModel } from "../src/adapters/chatgpt-web/limits";
 
@@ -11,7 +12,7 @@ import { readChatGptUsageModel } from "../src/adapters/chatgpt-web/limits";
 // positions and explicit Astra has six. Never infer a family from Default.
 const EXPLICIT_PICKER = readFileSync(new URL("./fixtures/chatgpt-model-picker-explicit-2026-10-28.html", import.meta.url), "utf8");
 
-for (const [effort, label, usageModel] of [["high", "6 Sol High", "other"], ["xhigh", "6 Sol Extra High", "other"], ["max", "6 Astra Max", "gpt-6-pro"]] as const) {
+for (const [effort, label, usageModel] of [["xhigh", "6 Sol Extra High", "other"], ["max", "6 Astra Max", "gpt-6-pro"]] as const) {
   test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)(`explicit picker selects exact GPT-6 ${effort} beside GPT-6.1`, async () => {
     const browser=await chromium.launch({executablePath:process.env.CHATGPT_DOM_TEST_BROWSER,headless:true});
     try {
@@ -32,7 +33,7 @@ test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("explicit picker refuses abse
       const worker=Object.create(ChatGptBrowserWorker.prototype) as any;
       let failure: unknown;
       try {
-        await worker.selectModelAndEffort(page,CHATGPT_WEB_MODEL_ID,'high',{localToolsEnabled:false,solAvailable:true,extraHighAvailable:true,proAvailable:true},undefined,false,'6');
+        await worker.selectModelAndEffort(page,CHATGPT_WEB_MODEL_ID,'xhigh',{localToolsEnabled:false,solAvailable:true,extraHighAvailable:true,proAvailable:true},undefined,false,'6');
       } catch (error) { failure=error; }
       expect(String(failure)).toContain('could not be selected and verified');
       expect(await page.locator('#prompt-textarea').innerText()).toBe('Draft');await page.close();
@@ -224,6 +225,110 @@ const dec07Rows = (radix = "") => `
       <div role="menuitemradio" aria-checked="false" data-key="5.6"${radix}><div data-menu-row-content><div><span>GPT-5.6</span><span>Leaving on December 23</span></div></div></div>`;
 const keyedSelection = (html: string) => html.replace("selected=row.textContent.trim();", "selected=row.dataset.key||row.textContent.trim();");
 const nov23AdvancedRows = /(<div id="advanced"[^>]*>)[\s\S]*?(\n    <\/div>\n  <\/div><\/div><script>)/;
+
+// Live Chat-mode capture on 2026-12-12: bare 6.2 and 6 rows, plain GPT-5.6
+// with a retirement notice, and three unlocked positions for every family.
+test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("December 12 Chat picker verifies three available efforts and rejects stale Extra High or Pro capabilities", async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHATGPT_DOM_TEST_BROWSER, headless: true });
+  try {
+    const caps = { localToolsEnabled: false, solAvailable: true, extraHighAvailable: true, proAvailable: true };
+    const worker = Object.create(ChatGptBrowserWorker.prototype) as any;
+    const rows = `
+      <div role="menuitemradio" aria-checked="true" data-model-selected="true" data-key="Latest"><div data-menu-row-content><span>6.2</span></div></div>
+      <div role="menuitemradio" aria-checked="false" data-key="6"><div data-menu-row-content><span>6</span></div></div>
+      <div role="menuitemradio" aria-checked="false" data-key="5.6"><div data-menu-row-content><div><span>GPT-5.6</span><span>Leaving on December 23</span></div></div></div>`;
+    const html = keyedSelection(nov23Picker().replace(nov23AdvancedRows, (_, open, close) => open + rows + close))
+      .replace("['Instant','Medium','High','Extra High','Pro']", "['Instant','Medium','High']")
+      .replaceAll("of 5.", "of 3.")
+      .replace('aria-valuemax="4"', 'aria-valuemax="2"')
+      .replace("Math.min(4,value+", "Math.min(2,value+");
+    for (const family of ["6.2", "6", "5.6"] as const) {
+      for (const [effort, label] of [["low", "Instant"], ["medium", "Medium"], ["high", "High"]] as const) {
+        const page = await browser.newPage();
+        try {
+          await page.setContent(html);
+          const mode = await worker.selectModelAndEffort(page, CHATGPT_WEB_MODEL_ID, effort, caps, undefined, false, family);
+          expect(mode.selection.label).toBe(`${family} ${label}`);
+          await worker.assertSelectedEffort(page, mode);
+          expect(await page.locator("#prompt-textarea").innerText()).toBe("Draft");
+        } finally { await page.close(); }
+      }
+      for (const effort of ["xhigh", "max"] as const) {
+        const page = await browser.newPage();
+        try {
+          await page.setContent(html);
+          let failure: unknown;
+          try {
+            await worker.selectModelAndEffort(page, CHATGPT_WEB_MODEL_ID, effort, caps, undefined, false, family);
+          } catch (error) { failure = error; }
+          expect(failure).toBeInstanceOf(Error);
+          expect(String((failure as Error).cause)).toContain("does not expose item index");
+          expect(await page.locator("#prompt-textarea").innerText()).toBe("Draft");
+        } finally { await page.close(); }
+      }
+    }
+  } finally { await browser.close(); }
+}, 60_000);
+
+test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("numbered 6.2 and 6 keep their three efforts beside the named models", async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHATGPT_DOM_TEST_BROWSER, headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(nov23Picker()
+      .replace(nov23AdvancedRows, (_, open, close) => open + `
+        <div role="menuitemradio" aria-checked="false">GPT-6.3 Astra</div>
+        <div role="menuitemradio" aria-checked="false">GPT-6.2 Sol</div>
+        <div id="numbered-62" role="menuitemradio" aria-checked="true">6.2</div>
+        <div id="older" role="menuitem" tabindex="0" data-radix-collection-item aria-haspopup="menu" aria-expanded="false">Older models</div>` + close)
+      .replace("['Instant','Medium','High','Extra High','Pro']", "['Instant','Medium','High']")
+      .replaceAll("of 5.", "of 3.")
+      .replace('aria-valuemax="4"', 'aria-valuemax="2"')
+      .replace("Math.min(4,value+", "Math.min(2,value+")
+      .replace(/    for\(const row of advanced.children\) row.onclick=.*\n/, `
+        const older = document.querySelector('#older');
+        function pick(family) {
+          selected = family;
+          document.querySelector('#numbered-62').setAttribute('aria-checked', String(family === 'Latest'));
+          document.querySelector('#older-menu')?.remove();
+          older.setAttribute('aria-expanded', 'false');
+          older.removeAttribute('aria-controls');
+          view(false);
+          render();
+        }
+        document.querySelector('#numbered-62').onclick = () => pick('Latest');
+        older.onclick = () => {
+          older.setAttribute('aria-expanded', 'true');
+          older.setAttribute('aria-controls', 'older-menu');
+          document.body.insertAdjacentHTML('beforeend', '<div id="older-menu" role="menu" aria-labelledby="older"><div role="menuitemradio" aria-checked="false">GPT-6 Sol</div><div id="numbered-6" role="menuitemradio" aria-checked="' + (selected === '6') + '">6</div></div>');
+          document.querySelector('#numbered-6').onclick = () => pick('6');
+        };
+      `));
+    const worker = Object.create(ChatGptBrowserWorker.prototype) as any;
+    const caps = { localToolsEnabled: false, solAvailable: true, extraHighAvailable: false, proAvailable: false };
+    for (const [effort, label] of [["low", "Instant"], ["medium", "Medium"], ["high", "High"]] as const) {
+      for (const family of ["6.2", "6"] as const) {
+        const mode = await worker.selectModelAndEffort(page, CHATGPT_WEB_MODEL_ID, effort, caps, undefined, false, family);
+        expect(mode.selection.label).toBe(`${family} ${label}`);
+        await worker.assertSelectedEffort(page, mode);
+      }
+    }
+    expect(await page.locator("#prompt-textarea").innerText()).toBe("Draft");
+    const control = page.locator('button[data-composer-navigation-target="reasoning"]');
+    await control.dispatchEvent("click");
+    const activation = await activateChatGptEffortMenu(page, control);
+    await page.locator("#status").evaluate(status => { status.textContent = "6 Sol High, 3 of 3."; });
+    await expect(assertChatGptModelFamily(activation, "6", "high", 2)).rejects.toMatchObject({ code: "model_version_unavailable" });
+    await page.keyboard.press("Escape");
+    await page.setContent(`<div role="menu">
+      <div role="menuitemradio" aria-checked="true">GPT-6.2 Sol</div>
+      <div role="menuitemradio" aria-checked="false">GPT-6 Sol</div>
+    </div>`);
+    for (const version of ["6.2", "6"] as const) {
+      const option = await chatGptModelOption(page.getByRole("menu"), { version, name: "sol", numberedOnly: true });
+      expect(await option.count()).toBe(0);
+    }
+  } finally { await browser.close(); }
+}, 60_000);
 
 test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("December 7 picker selects GPT-5.6, GPT-6.2 and GPT-6 rows without Sol in their titles (#1035)", async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHATGPT_DOM_TEST_BROWSER, headless: true });
